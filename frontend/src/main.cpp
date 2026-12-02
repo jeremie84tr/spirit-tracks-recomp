@@ -398,7 +398,7 @@ ntr::VideoSettings video_for(const Settings& s) {
 //   <frame> press A+Up [frames]   <frame> touch x,y [frames]   <frame> blow [frames] (blowsample: the sample)   <frame> shot file.png
 //   <frame> savestate N   <frame> loadstate N   <frame> quit
 //   <frame> view yaw pitch x y dolly   (testing the camera: a view of our own, Runtime::set_view_offset; all 0: off)
-//   <frame> ramdump file.bin           (the 4 MB main RAM, reverse engineering: diff two)
+//   <frame> ramdump file.bin           (4 MB main RAM, DTCM, ITCM; reverse engineering)
 //   <frame> steer X [frames]           (the gamepad's left stick across, -1000..1000: the train's rail switch)
 struct ScriptStep {
     uint64_t frame = 0, frames = 4;
@@ -658,8 +658,13 @@ public:
                 if (!st.window_shot.empty()) window_shot_ = st.window_shot;
                 if (!st.ram_dump.empty())
                     if (FILE* out = std::fopen(st.ram_dump.c_str(), "wb")) {
-                        std::vector<uint32_t> ram(0x100000);
-                        for (uint32_t k = 0; k < ram.size(); k++) ram[k] = rt_->peek32(0x02000000u + k * 4);
+                        // (then DTCM, 16 KB from 0x027E0000, and ITCM, 32 KB from 0x01FF8000: the game's managers
+                        // and its fast code)
+                        std::vector<uint32_t> ram(0x100000 + 0x1000 + 0x2000);
+                        for (uint32_t k = 0; k < ram.size(); k++)
+                            ram[k] = rt_->peek32(k < 0x100000 ? 0x02000000u + k * 4
+                                                 : k < 0x101000 ? 0x027E0000u + (k - 0x100000) * 4
+                                                                : 0x01FF8000u + (k - 0x101000) * 4);
                         std::fwrite(ram.data(), 4, ram.size(), out);
                         std::fclose(out);
                     }
