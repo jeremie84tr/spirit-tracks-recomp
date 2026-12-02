@@ -400,6 +400,7 @@ ntr::VideoSettings video_for(const Settings& s) {
 //   <frame> view yaw pitch x y dolly   (testing the camera: a view of our own, Runtime::set_view_offset; all 0: off)
 //   <frame> ramdump file.bin           (4 MB main RAM, DTCM, ITCM; reverse engineering)
 //   <frame> steer X [frames]           (the gamepad's left stick across, -1000..1000: the train's rail switch)
+//   <frame> fire [frames]              (RT held: the train's cannon)
 struct ScriptStep {
     uint64_t frame = 0, frames = 4;
     uint32_t buttons = 0;
@@ -410,6 +411,7 @@ struct ScriptStep {
     bool quit = false;
     bool blow = false;  // the microphone hears blowing
     bool blow_sample = false;  // blowsample: the microphone hears the bundled blow sample
+    bool fire = false;  // fire: RT held (the train's cannon)
     bool view = false;  // view yaw pitch x y dolly
     std::array<double, 5> camera{};
     int save_slot = 0, load_slot = 0;  // savestate N / loadstate N
@@ -443,8 +445,8 @@ bool load_script(const fs::path& p, std::vector<ScriptStep>& out, std::string& e
         ss >> cmd;
         if (cmd == "quit") {
             s.quit = true;
-        } else if (cmd == "blow" || cmd == "blowsample") {
-            (cmd == "blow" ? s.blow : s.blow_sample) = true;
+        } else if (cmd == "blow" || cmd == "blowsample" || cmd == "fire") {
+            (cmd == "blow" ? s.blow : cmd == "fire" ? s.fire : s.blow_sample) = true;
             uint64_t frames;
             if (ss >> frames) s.frames = frames;
         } else if (cmd == "savestate" || cmd == "loadstate") {
@@ -647,6 +649,7 @@ public:
         int tx = s_.touch_x.load(), ty = s_.touch_y.load();
         bool blow = live && s_.blow.load();
         bool blow_sample = live && s_.blow_sample.load();
+        bool fire = live && st::train::fire_held.load();  // (RT: the train's cannon)
         int steer = live ? st::train::steer_x.load() : 0;  // (the left stick across: the train's rail switch)
         int look_x = live ? st::train::look_x.load() : 0, look_y = live ? st::train::look_y.load() : 0;
         // (a script's steps first, as in Phantom Hourglass: its buttons drive Button actions as a player's would)
@@ -681,6 +684,7 @@ public:
                 if (st.tx >= 0) touching = true, tx = st.tx, ty = st.ty;
                 if (st.blow) blow = true;
                 if (st.blow_sample) blow_sample = true;
+                if (st.fire) fire = true;
                 if (st.steer) steer = st.steer;
                 if (st.look) look_x = st.look_x, look_y = st.look_y;
             }
@@ -775,6 +779,9 @@ public:
         if (const int slot = s_.state_save.exchange(0)) start_save(slot);
         if (const int slot = s_.state_load.exchange(0)) start_load(slot);
         train_sticks(steer, look_x, look_y, touching);
+        // The cannon (st_train.hpp, st_train_cannon): RT pressed fires once, while the game can (a finger first).
+        if (fire && !fire_last_ && !touching && train_pad && cannon_ready()) st::train::fire = true;
+        fire_last_ = fire;
         {
             std::array<double, 5> c;
             {
@@ -948,6 +955,92 @@ private:
         gl_->fill({cx - 0.5f * u, cy - 0.5f * u, 1.0f * u, 1.0f * u}, 0xFFFFFFFFu);
     }
 
+    // The train cannon's target (st_train.hpp), on the touch screen drawn at `bottom` (`extra`: its wide pixels each
+    // side): a sight around it and a dot on it - what RT fires at - dark edged, in the look of the train the cannon
+    // belongs to (its part set, st::train::cannon_kind; gold when not known):
+    //   lord (the Spirit Train)  gold corners, a teal dot        wood  wood brown corners, a cream dot
+    //   iron (steel)             gunmetal corners, rivets, red   bone  ivory cross hairs, a red dot
+    //   euro                     cream diamond on maroon, gold   fest  green corners, red tips, a yellow dot
+    //   cute (sweets)            a pink ring, a caramel dot      gold  bright gold corners doubled
+    void draw_sight(const st::Rect& bottom, int extra) {
+        if (!s_.train_pad.load() || !cannon_ready() || !st::train::target_on.load()) return;
+        const int tx = st::train::target_x.load(), ty = st::train::target_y.load();
+        if (tx < -extra || tx >= 256 + extra) return;
+        const float sx = bottom.w / (256.0f + 2.0f * float(extra)), sy = bottom.h / 192.0f;
+        const float cx = bottom.x + (float(tx) + float(extra)) * sx;
+        const float cy = bottom.y + float(ty) * sy;
+        const float u = std::max(1.0f, sy);  // one DS pixel
+        constexpr uint32_t kEdge = 0xC0000000u;
+        auto box = [&](float x, float y, float w, float h, uint32_t argb) { gl_->fill({x, y, w, h}, argb); };
+        // (a square of side 2t at offset dx, dy from the middle)
+        auto dot = [&](float dx, float dy, float t, uint32_t argb) { box(cx + dx - t, cy + dy - t, 2 * t, 2 * t, argb); };
+        // Four corners: r from the middle, arms `len` long, `t` thick.
+        auto corners = [&](float r, float len, float t, uint32_t argb) {
+            for (const float kx : {-1.0f, 1.0f})
+                for (const float ky : {-1.0f, 1.0f}) {
+                    const float x = kx < 0 ? cx - r : cx + r - t, y = ky < 0 ? cy - r : cy + r - t;
+                    box(kx < 0 ? cx - r : cx + r - len, y, len, t, argb);
+                    box(x, ky < 0 ? cy - r : cy + r - len, t, len, argb);
+                }
+        };
+        // Four ticks pointing at the middle, from r out to r + len.
+        auto ticks = [&](float r, float len, float t, uint32_t argb) {
+            box(cx - t / 2, cy - r - len, t, len, argb), box(cx - t / 2, cy + r, t, len, argb);
+            box(cx - r - len, cy - t / 2, len, t, argb), box(cx + r, cy - t / 2, len, t, argb);
+        };
+        // A square ring, r out, t thick (corners cut: rounder).
+        auto ring = [&](float r, float t, uint32_t argb) {
+            box(cx - r + t, cy - r, 2 * r - 2 * t, t, argb), box(cx - r + t, cy + r - t, 2 * r - 2 * t, t, argb);
+            box(cx - r, cy - r + t, t, 2 * r - 2 * t, argb), box(cx + r - t, cy - r + t, t, 2 * r - 2 * t, argb);
+        };
+        // A diamond outline, its tips r out, its line t thick (a square of side t every pixel along it).
+        auto diamond = [&](float r, float t, uint32_t argb) {
+            for (float k = 0; k <= r; k += u) {
+                const float w = r - k;
+                dot(-w, -k, t / 2, argb), dot(w, -k, t / 2, argb), dot(-w, k, t / 2, argb), dot(w, k, t / 2, argb);
+            }
+        };
+        switch (st::train::cannon_kind.load()) {
+        case 1:  // wood
+            corners(11 * u, 7 * u, 4 * u, kEdge), corners(10 * u, 5 * u, 2 * u, 0xFF9A6434u);
+            dot(0, 0, 2 * u, kEdge), dot(0, 0, 1 * u, 0xFFF2DDB0u);
+            break;
+        case 2:  // iron
+            corners(11 * u, 6 * u, 3 * u, kEdge), corners(10 * u, 4 * u, 1 * u, 0xFF9AA2AAu);
+            for (const float kx : {-1.0f, 1.0f})
+                for (const float ky : {-1.0f, 1.0f}) dot(kx * 7 * u, ky * 7 * u, 1.5f * u, kEdge), dot(kx * 7 * u, ky * 7 * u, 0.5f * u, 0xFFD0D6DCu);
+            dot(0, 0, 1.5f * u, kEdge), dot(0, 0, 0.5f * u, 0xFFE02828u);
+            break;
+        case 3:  // bone
+            ticks(4 * u, 7 * u, 3 * u, kEdge), ticks(5 * u, 5 * u, 1 * u, 0xFFF0EAD6u);
+            dot(0, 0, 2 * u, kEdge), dot(0, 0, 1 * u, 0xFFD83A2Au);
+            break;
+        case 4:  // euro
+            diamond(12 * u, 3 * u, kEdge), diamond(12 * u, 2 * u, 0xFF6A1818u), diamond(12 * u, 1 * u, 0xFFF4EAD0u);
+            dot(0, 0, 1.5f * u, kEdge), dot(0, 0, 0.5f * u, 0xFFE8B830u);
+            break;
+        case 5:  // fest
+            corners(11 * u, 6 * u, 3 * u, kEdge), corners(10 * u, 4 * u, 1 * u, 0xFF20B030u);
+            for (const float kx : {-1.0f, 1.0f})
+                for (const float ky : {-1.0f, 1.0f}) dot(kx * 9.5f * u, ky * 9.5f * u, 0.5f * u, 0xFFE02020u);
+            dot(0, 0, 2 * u, kEdge), dot(0, 0, 1 * u, 0xFFFFE030u);
+            break;
+        case 6:  // cute
+            ring(11 * u, 3 * u, kEdge), ring(10 * u, 1 * u, 0xFFFF8CC8u);
+            dot(0, 0, 2 * u, kEdge), dot(0, 0, 1 * u, 0xFFE09A3Cu);
+            break;
+        case 7:  // gold
+            corners(12 * u, 7 * u, 3 * u, kEdge), corners(11 * u, 5 * u, 1 * u, 0xFFFFE04Au);
+            corners(8 * u, 3 * u, 1 * u, 0xFFC89A1Cu);
+            dot(0, 0, 1.5f * u, kEdge), dot(0, 0, 0.5f * u, 0xFFFFF4B0u);
+            break;
+        default:  // lord (the Spirit Train), or not known
+            corners(11 * u, 6 * u, 3 * u, kEdge), corners(10 * u, 4 * u, 1 * u, 0xFFFFC83Cu);
+            dot(0, 0, 1.5f * u, kEdge), dot(0, 0, 0.5f * u, 0xFF30C8C0u);
+            break;
+        }
+    }
+
     // A save state of the frame being shown: its picture now, the state itself when the game gives a moment.
     void start_save(int slot) {
         if (save_slot_) {  // (one at a time; the resume state right after)
@@ -1098,6 +1191,7 @@ private:
             gl_->draw_hd_text(sl, d.second, layer_wide(sl) ? extra : 0, hud_here ? frame_hud.data() : nullptr,
                               hud_here ? frame_hud_count : 0);
             if (sl == 1) draw_pointer(d.second, layer_wide(1) ? extra : 0);
+            if (sl == 1) draw_sight(d.second, layer_wide(1) ? extra : 0);
             st::second::end();
         } else {
             const Layout shown = view.layout == Layout::Top && s_.pointer_shown.load() ? Layout::Bottom : view.layout;
@@ -1124,6 +1218,7 @@ private:
                 gl_->draw_top_subtitles_on_bottom(v.bottom, layer_wide(1) ? extra : 0, ui);
             }
             if (!one_view) draw_pointer(v.bottom, layer_wide(1) ? extra : 0);  // (one view: no touch screen shown)
+            if (!one_view) draw_sight(v.bottom, layer_wide(1) ? extra : 0);
         }
         // The minimap: the screen not shown, small, where the phone's pad put it (st::pad::map_*), like a game's
         // corner map. The same picture as that screen would show, kept to its own shape inside the rectangle.
@@ -1427,8 +1522,15 @@ private:
     bool have_last_ = false;
     int save_slot_ = 0, load_slot_ = 0;  // a save or load under way
     std::vector<uint8_t> load_hd_text_;
+    bool fire_last_ = false;   // RT held, last frame (the cannon fires once per press)
     bool steer_armed_ = true;  // the left stick was back near the middle since the last rail switch (train_sticks)
     uint64_t drawn_frame_ = 0;  // the emulated frame draw() last showed
+
+    // The train's cannon can fire now: the game asked for a tap to fire at in the last frames (st_train_cannon).
+    static bool cannon_ready() {
+        const uint64_t at = st::train::cannon_frame.load();
+        return at != 0 && st::pad_frame() <= at + 2;
+    }
 
     // The train's gamepad controls (st_train.hpp): the left stick across asks for the rail switch that way, and the
     // right stick turns the view (both done in the game's own code: st_hooks.cpp, st_train_update and st_train_look).
@@ -2565,7 +2667,7 @@ int main(int argc, char** argv) {
         }
         if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))
             if (mode->refresh_rate > 1.0f) shared.display_hz = int(std::lround(mode->refresh_rate));
-        // The train's controls (st_train.hpp): the right stick and the left stick across.
+        // The train's controls (st_train.hpp): the right stick, the left stick across and RT.
         {
             const bool on = pad && !menu_open;
             const float rx = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f : 0.0f;
@@ -2574,6 +2676,8 @@ int main(int argc, char** argv) {
             st::train::look_y = int(std::clamp(ry, -1.0f, 1.0f) * 1000.0f);
             const float lx = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f : 0.0f;
             st::train::steer_x = int(std::clamp(lx, -1.0f, 1.0f) * 1000.0f);
+            // (RT, past half way: the cannon)
+            st::train::fire_held = on && SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384;
         }
         shared.fast_forward = !menu_open && keys[SDL_SCANCODE_GRAVE];
         // The microphone: M (the key marked M, wherever the layout puts it: on AZERTY it is QWERTY's ;) or the right

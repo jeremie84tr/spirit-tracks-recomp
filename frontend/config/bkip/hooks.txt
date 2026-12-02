@@ -70,3 +70,6 @@ ov026 02102924 instead st_train_speed                # func_ov026_02102924: a Tr
 ov026 020e79f4 before  st_train_update    =e580133c  # str r1, [r0, #0x33c]
 # The view turned by the gamepad's right stick, in the train camera's touch handler (st_train_look).
 ov026 02130690 instead st_train_look      =e92d4038  # push {r3, r4, r5, lr}
+# The cannon (st_train_cannon): where the train's touch screen code looks for a tap on the picture to fire at, each
+# frame while a car carries a weapon (its target picked, shown, and fired at with RT).
+ov026 020e01c0 before  st_train_cannon    =e92d4078  # push {r3, r4, r5, r6, lr}
