@@ -2,6 +2,7 @@
 // unit tested on its own (tests/test_gx.cpp).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -108,7 +109,8 @@ struct Match {
     // (index in a, index in b).
     std::vector<std::pair<size_t, size_t>> chains;
     std::vector<size_t> to_a;  // entry_map(a, b)
-    double pivot = 0;          // the view depth b's camera turns about
+    // What the camera turns about (camera_pivot), in a's view and in b's.
+    std::array<double, 3> pivot_a{}, pivot_b{};
 };
 Match match(const std::vector<Entry>& a, const std::vector<Entry>& b);
 // With `why` (debugging), it is sized as `b` and each matrix command's first entry gets how it was blended:
