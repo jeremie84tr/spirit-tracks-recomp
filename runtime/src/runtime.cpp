@@ -207,6 +207,8 @@ void RuntimeImpl::map_pages() {
     for (u32 a = 0; a < std::min<u32>(arm9.ITCMSize, 0x02000000); a += 0x1000)
         read_pages_[a >> 12] = arm9.ITCM + (a & (melonDS::ITCMPhysicalSize - 1));
     write_pages_ = read_pages_;
+    // Debugging: ST_WATCH=0x0204AF1C[,...] logs each write to those words (their pages take the slow path).
+    for (const u32 w : watch_words()) write_pages_[w >> 12] = nullptr;
     cpu.read_pages = read_pages_.data();
     cpu.write_pages = write_pages_.data();
 }
@@ -229,19 +231,54 @@ u32 RuntimeImpl::bus_read8(u32 a) {
     nds->ARM9Timestamp = u64(cpu.cycles);
     return nds->ARM9Read8(a);
 }
+const std::vector<u32>& RuntimeImpl::watch_words() {
+    static const std::vector<u32> words = [] {
+        std::vector<u32> out;
+        if (const char* s = std::getenv("ST_WATCH"))
+            for (char* p = const_cast<char*>(s); *p;) {
+                char* end = nullptr;
+                const unsigned long w = std::strtoul(p, &end, 0);
+                if (end == p) break;
+                out.push_back(u32(w) & ~3u);
+                p = *end ? end + 1 : end;
+            }
+        return out;
+    }();
+    return words;
+}
+
+void RuntimeImpl::watch_write(u32 a, u32 v, u32 size) {
+    for (const u32 w : watch_words())
+        if (a < w + 4 && a + size > w) {
+            // (with the code addresses on the stack: the callers' return addresses are among them)
+            char stack[128] = "";
+            for (u32 o = 0, n = 0; o < 0x80 && n < 8; o += 4) {
+                const u32 x = ntr_rd32(&cpu, cpu.r[13] + o);
+                if ((x >= 0x01FF8000u && x < 0x02000000u) || (x >= 0x02004000u && x < 0x02180000u && !(x & 1)))
+                    n++, std::snprintf(stack + std::strlen(stack), sizeof stack - std::strlen(stack), " %08X", x);
+            }
+            std::fprintf(stderr, "watch: frame %llu [%08X] <- %0*X (%u bytes) lr %08X r0 %08X r1 %08X sp %08X stack%s\n",
+                         (unsigned long long)frames_, a, int(size * 2), v, size, cpu.r[14], cpu.r[0], cpu.r[1],
+                         cpu.r[13], stack);
+        }
+}
+
 void RuntimeImpl::bus_write32(u32 a, u32 v) {
+    if (!watch_words().empty()) watch_write(a, v, 4);
     if (options.trace_files && (a & ~0xFu) == 0x040001A0u) trace_cart_write(a, v, 4);
     nds->ARM9Timestamp = u64(cpu.cycles);
     nds->ARM9Write32(a, v);
     sync_after_io(a);
 }
 void RuntimeImpl::bus_write16(u32 a, u32 v) {
+    if (!watch_words().empty()) watch_write(a, v, 2);
     if (options.trace_files && (a & ~0xFu) == 0x040001A0u) trace_cart_write(a, v, 2);
     nds->ARM9Timestamp = u64(cpu.cycles);
     nds->ARM9Write16(a, u16(v));
     sync_after_io(a);
 }
 void RuntimeImpl::bus_write8(u32 a, u32 v) {
+    if (!watch_words().empty()) watch_write(a, v, 1);
     if (options.trace_files && (a & ~0xFu) == 0x040001A0u) trace_cart_write(a, v, 1);
     nds->ARM9Timestamp = u64(cpu.cycles);
     nds->ARM9Write8(a, u8(v));

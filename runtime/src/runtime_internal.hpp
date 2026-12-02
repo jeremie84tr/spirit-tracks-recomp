@@ -180,6 +180,8 @@ private:
     std::unordered_set<u32> resume_pcs_;  // where loaded states' threads resume (on the interpreter)
 
     std::vector<uint8_t*> read_pages_, write_pages_;
+    static const std::vector<u32>& watch_words();  // ST_WATCH (debugging)
+    void watch_write(u32 a, u32 v, u32 size);
     std::unordered_map<u32, std::vector<const NtrFuncEntry*>> functions_;
     std::vector<const NtrOverlayInfo*> overlays_by_id_;
     std::vector<const NtrOverlayInfo*> interpreted_;

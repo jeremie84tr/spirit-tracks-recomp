@@ -353,9 +353,9 @@ std::array<double, 3> vec_mul(const std::array<double, 3>& v, const Mat3& m) {
 }
 
 // The camera, blended as the motion it is: its 3x3 part along the shortest arc (blend_linear; element-wise when that
-// does not decompose), and turning about the point it looks at, straight ahead at `depth` (the view depth of what is in
-// the middle of the picture: the train, Link; 0 turns it about its eye): that point goes in a straight line from where
-// the first camera looks to where the second does, and stays straight ahead. Blended element-wise, the world shrinks
+// does not decompose), and turning about a pivot: the point `va` in the view of `a`, `vb` in the view of `b` (what the
+// camera turns about: camera_pivot; zero turns it about its eye). That point goes in a straight line in the world, and
+// is shown between where the two cameras show it. Blended element-wise, the world shrinks
 // while the camera turns (by 1.5% halfway through a 20-degree turn: the picture pulsed), and a camera following the
 // train turns about the train, which moves meanwhile.
 // The translation is worked out from that point in the world once the 3x3 part is rounded, never blended as the game
@@ -365,7 +365,9 @@ std::array<double, 3> vec_mul(const std::array<double, 3>& v, const Mat3& m) {
 // camera turned about first, which failed its determinant test below about 5 degrees a scene: nearly every turn on the
 // train was blended element-wise, with that rounding.)
 // False when a matrix does not invert, or its rotation jumped (the caller then blends element-wise).
-bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& out, size_t ib, double t, double depth = 0) {
+using Vec3 = std::array<double, 3>;
+bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& out, size_t ib, double t, Vec3 va = {},
+                  Vec3 vb = {}) {
     const uint8_t op = out[ib].op;
     int rows[3], trans;
     if (!linear_rows(op, rows)) return false;
@@ -384,10 +386,11 @@ bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& ou
     }
     Mat3 ia_inv, ib_inv;
     if (!invert(ra, ia_inv) || !invert(rb, ib_inv)) return false;
-    if (!std::isfinite(depth)) depth = 0;
-    // The points each camera looks at: p R + t = (0, 0, depth).
-    const std::array<double, 3> pa = vec_mul({-ta[0], -ta[1], depth - ta[2]}, ia_inv);
-    const std::array<double, 3> pb = vec_mul({-tb[0], -tb[1], depth - tb[2]}, ib_inv);
+    for (double* v : {&va[0], &va[1], &va[2], &vb[0], &vb[1], &vb[2]})
+        if (!std::isfinite(*v)) *v = 0;
+    // The pivot in the world, as each camera sees it: p R + t = va (vb).
+    const std::array<double, 3> pa = vec_mul({va[0] - ta[0], va[1] - ta[1], va[2] - ta[2]}, ia_inv);
+    const std::array<double, 3> pb = vec_mul({vb[0] - tb[0], vb[1] - tb[1], vb[2] - tb[2]}, ib_inv);
     switch (blend_linear(a, ia, out, ib, t)) {
     case Linear::Blended: break;
     case Linear::Jumped: return false;
@@ -405,7 +408,8 @@ bool blend_camera(const std::vector<Entry>& a, size_t ia, std::vector<Entry>& ou
     std::array<double, 3> p;
     for (int k = 0; k < 3; k++) p[k] = pa[k] + (pb[k] - pa[k]) * t;
     const std::array<double, 3> pm = vec_mul(p, rm);
-    const double want[3] = {0, 0, depth};
+    double want[3];  // (where the blended camera shows it: between where the two show it)
+    for (int k = 0; k < 3; k++) want[k] = va[size_t(k)] + (vb[size_t(k)] - va[size_t(k)]) * t;
     for (int r = 0; r < 3; r++) {
         const double v = want[r] - pm[r];
         out[ib + trans + r].param = uint32_t(int32_t(std::clamp(std::round(v * 4096.0), -2147483648.0, 2147483647.0)));
@@ -552,6 +556,8 @@ World blend_in_world(const std::vector<Entry>& a, size_t ia, const std::vector<E
 namespace {
 double middle_depth(const std::vector<Entry>& e);
 double pivot_depth(const std::vector<Entry>& e);
+void camera_pivot(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<size_t>& to_a, Vec3& va,
+                  Vec3& vb);
 // The matrix commands that made a position matrix, in order (at most 12, as draws() keeps them).
 struct Chain {
     std::array<uint32_t, 12> at{};
@@ -658,7 +664,7 @@ Match pair_commands(const std::vector<Entry>& a, const std::vector<Entry>& b) {
 
 Match match(const std::vector<Entry>& a, const std::vector<Entry>& b) {
     Match m = pair_commands(a, b);
-    m.pivot = pivot_depth(b);
+    camera_pivot(a, b, m.to_a, m.pivot_a, m.pivot_b);
     return m;
 }
 
@@ -745,7 +751,10 @@ Blend blend(const std::vector<Entry>& a, const std::vector<Entry>& b, std::vecto
     for (size_t p = 0; p < cam_len; p++) cam_changed |= a[cam_a + p].param != b[cam_b + p].param;
     char cam_how = 0;
     if (cam_changed) {
-        if (blend_camera(a, cam_a, out, cam_b, double(num) / den, given ? given->pivot : pivot_depth(b))) {
+        Vec3 va, vb;
+        if (given) va = given->pivot_a, vb = given->pivot_b;
+        else camera_pivot(a, b, m.to_a, va, vb);
+        if (blend_camera(a, cam_a, out, cam_b, double(num) / den, va, vb)) {
             cam_how = 'C';
         } else {
             // (A matrix that does not invert, or a rotation that jumped: element-wise.)
@@ -1200,6 +1209,60 @@ double pivot_depth(const std::vector<Entry>& e) {
     if (z.empty()) return 0;
     std::nth_element(z.begin(), z.begin() + long(z.size() / 2), z.end());
     return z[z.size() / 2];
+}
+
+// What the camera turns about (blend_camera), in the views of `a` and `b`: what stays where it is on screen while the
+// camera turns. The game's camera on the train goes round the train (or Link) and keeps it in its place in the picture,
+// and the train goes on along the rails meanwhile: of the draws placed with the camera (in the world: not what the game
+// draws in the view itself, which stays on the screen whatever the camera does), on screen in both scenes, those that
+// moved least on screen (within a pixel or a tenth of the least move), the nearest of them: the 3x3 part's rounding
+// (half a 1/4096 step) puts the eye off by that times the pivot's distance, and what is near shows it most (turning
+// slowly, the distance moves less than a pixel too). Its place in each view: va, vb. With none, straight ahead at pivot_depth (what is in the middle of the picture). (Before, always
+// that: with the camera low, the train is low in the picture and the middle shows only the distance; turned about a
+// point 100 units away while it went round the train 1 unit away, the blended camera's eye was off along the view by
+// the distance times (1 - cos) of half the turn: the train, near, was drawn bigger or smaller in every blended frame,
+// 3 to 8 pixels to and fro (the forest realm, the view low and towards the south-west).)
+void camera_pivot(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<size_t>& to_a, Vec3& va,
+                  Vec3& vb) {
+    va = vb = {0, 0, pivot_depth(b)};
+    const size_t ca = camera_load(a), cb = camera_load(b);
+    if (ca == SIZE_MAX || cb == SIZE_MAX || a[ca].op != b[cb].op) return;
+    const size_t len = size_t(entry_count(b[cb].op));
+    if (ca + len > a.size() || cb + len > b.size()) return;
+    // Whether a draw's position matrix starts from (a copy of) the scene's camera.
+    const auto placed = [&](const std::vector<Entry>& e, size_t cam, const Draw& d) {
+        if (d.chain.empty()) return false;
+        const size_t i = d.chain.front();
+        if (e[i].op != e[cam].op || i + len > e.size()) return false;
+        for (size_t k = 0; k < len; k++)
+            if (e[i + k].param != e[cam + k].param) return false;
+        return true;
+    };
+    const std::vector<Draw> da = draws(a), db = draws(b);
+    std::vector<const Draw*> a_at(a.size(), nullptr);
+    for (const Draw& d : da) a_at[d.index] = &d;
+    struct Still {
+        double moved;
+        const Draw *a, *b;
+    };
+    std::vector<Still> still;
+    const auto on_screen = [](const Draw& d) { return d.w > 0 && d.x >= 0 && d.x < 256 && d.y >= 0 && d.y < 192; };
+    for (const Draw& d : db) {
+        if (d.index >= to_a.size() || to_a[d.index] == SIZE_MAX || !a_at[to_a[d.index]]) continue;
+        const Draw& o = *a_at[to_a[d.index]];
+        if (!on_screen(d) || !on_screen(o) || !placed(b, cb, d) || !placed(a, ca, o)) continue;
+        still.push_back({std::hypot(d.x - o.x, d.y - o.y), &o, &d});
+    }
+    if (still.empty()) return;
+    double least = still.front().moved;
+    for (const Still& s : still) least = std::min(least, s.moved);
+    std::vector<const Still*> near;
+    for (const Still& s : still)
+        if (s.moved <= least + std::max(1.0, least / 10)) near.push_back(&s);
+    const Still& p = **std::min_element(near.begin(), near.end(), [](const Still* x, const Still* y) {
+        return std::abs(x->b->view[2]) < std::abs(y->b->view[2]);
+    });
+    va = p.a->view, vb = p.b->view;
 }
 
 }  // namespace

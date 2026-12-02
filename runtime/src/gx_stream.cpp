@@ -392,6 +392,18 @@ void Streams::interpolate_scene(const Scene& prev, const Scene& scene) {
         std::fprintf(trace_, "vb %llu: blend %d/%d (gap %d): %zu params, %zu snapped%s, %s opcodes\n",
                      (unsigned long long)vblanks_, gap - 1, gap, gap, b.blended, b.snapped, b.cut ? ", CUT" : "",
                      same_opcodes(prev.entries, scene.entries) ? "same" : "different");
+        // Where the new scene's camera looks (its heading, x towards z, and pitch in degrees, in the world) and the view
+        // depth it was turned about: rough scenes found with the report can be told apart by the camera's angle.
+        for (const std::vector<Entry>* e : {&scene.entries, static_cast<const std::vector<Entry>*>(&entries)}) {
+            Camera c;
+            if (!scene_camera(*e, c)) continue;
+            const double fx = -c.r[0][2], fy = -c.r[1][2], fz = -c.r[2][2];  // (the view looks down -z)
+            double eye[3];
+            for (int k = 0; k < 3; k++) eye[k] = -(c.t[0] * c.r[k][0] + c.t[1] * c.r[k][1] + c.t[2] * c.r[k][2]);
+            std::fprintf(trace_, "vb %llu: %s heading %.2f pitch %.2f roll-x %.4f eye %.3f,%.3f,%.3f pivot %.2f\n",
+                         (unsigned long long)vblanks_, e == &entries ? "out camera" : "camera", std::atan2(fx, fz) * 57.29578,
+                         std::atan2(fy, std::hypot(fx, fz)) * 57.29578, c.r[1][0], eye[0], eye[1], eye[2], match_.pivot_b[2]);
+        }
         // (Smoothness needs the previous scene blended, and both two frames apart.)
         const bool steady = gap == 2 && trace_out_vblank_ == prev.vblank && prev.vblank - older_vblank_ == 2;
         std::vector<double> this_out;

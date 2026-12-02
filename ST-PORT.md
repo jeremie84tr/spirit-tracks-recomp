@@ -282,6 +282,49 @@ refreshes whose step in the game's time is more than 4 ms off. At 2x on the trai
 Free mode is still uneven on that Mac (41%): it draws the 3D again for every refresh, 6.7 ms on top of 10 ms of
 emulating, past the 16.7 ms of a frame. 60 fps mode draws it once a scene and fits.
 
+### The view turned low, towards the south-west (fixed 2026-12-02)
+
+Turning the view round the train (European ROM), the picture still jittered, and only with the camera low (looking a
+little up) and towards the south-west. Traced at 60 fps (`--interp`) from slot 9 of the train test folder (on the
+train in the forest realm, full speed), the view swept back and forth by touches low on the touch screen for 70 s
+(`touch x,36` and `x,60`, x from 10 to 220 in steps of 3 every 3 frames). `ST_GX_TRACE` now also writes, for every
+blended scene, where the new scene's camera looks (`camera heading` x towards z, `pitch`, `eye`, and the pivot's view
+depth) and the same for the blended camera (`out camera`), so rough scenes can be told apart by angle. The rough ones
+were all at heading -80 to -30 (x down, z up: south-west) and pitch +3 to +6: there the same 120 draws or so (the
+train and what is near it) were 3 to 12 pixels off in every blended frame, while the camera turned evenly.
+
+Cause: `blend_camera` turns the camera about a pivot, straight ahead at the view depth of what is in the middle of
+the picture, or (nothing there) the median depth of what is on screen. The game's camera on the train goes round the
+train (or Link), at a depth of about 1.4. Low and towards the south-west the train is low in the picture and the middle
+shows only the distance: the pivot was 90 to 145 units away. Turned about a point that far while it really went round
+one 1 unit away, the blended eye was off along the view by about the distance times (1 - cos) of half the turn of a
+scene, and the 3x3 part's rounding (half a 1/4096 step) times that distance added to it: a few hundredths of a unit,
+on something 1 unit away, every other frame. Elsewhere the train is in the middle, and the pivot was right.
+
+Now (`camera_pivot`, worked out once in `match`): the pivot is what stays where it is on screen while the camera turns:
+of the draws placed with the camera (their position matrix starts from a copy of it: not what the game draws in the
+view itself), on screen in both scenes, those that moved least on screen (within a pixel, or a tenth of the least
+move), the nearest of them. Its place in each scene's view (not only a depth straight ahead) goes to `blend_camera`,
+which keeps that point on a straight line in the world and shows it between where the two scenes show it. The nearest
+rather than the median: turning slowly, the distance too moves less than a pixel, and a far pivot multiplies the
+rounding. With nothing found, the depth in the middle as before.
+
+Measured over the same 70 s (`tools/gx_trace_report.py`, world draws whose step changed by more than 1 pixel):
+
+| | Before | After |
+|---|---|---|
+| Low, towards the south-west (127 scenes) | 8,369 of 47,590 (17.6%): some 120 draws a scene, 5 to 17 pixels at worst | 285 (0.6%); the scenes that had them 0.2 to 0.7 pixel at worst (a few single draws jumping, as before) |
+| The whole sweep (1,718 scenes) | 11,155 of 328,298 (3.4%) | 3,006 (0.9%) |
+
+`test_gx_jitter` has the case ("turning low, the train low in the picture": the camera 3 units from the train, a ring
+of hills 100 units away filling the middle): 0.39 / 2.87 pixels (rms / max at 60 fps) before, 0.10 / 0.31 after; the
+other cases unchanged.
+
+Left, the same before and after (so not the pivot): a few scenes where the whole world steps unevenly by 10 to 30
+pixels for a quarter of a second (heading about 165 with the camera low, VBlanks 578-590 of that run; one with the
+camera looking down and not turning, 2678-2684), and a few single draws jumping 10 to 40 pixels in one scene. Not
+looked into.
+
 ## A view of our own (testing the camera, 2026-11-30)
 
 `Runtime::set_view_offset(yaw, pitch, x, y, dolly)`: every frame shown is the scene replayed (`gx::Streams`) with

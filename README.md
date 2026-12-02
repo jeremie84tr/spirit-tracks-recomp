@@ -276,8 +276,8 @@ PC: [scripts/README.md](scripts/README.md).
 M (hold) = blow into the microphone, C (hold) = close the lid. F1 or Esc opens the menu. F5/F8 save/load a state.
 Tab/F2 switch screens, F3 sharp/smooth, F4 FPS counter, F11 fullscreen, F12 screenshot, \` (hold) fast-forward.
 Gamepads work too (the menu can make the left stick an analog stick). On the train (Europe, revision 0): B / Y (A / X on an
-Xbox pad) move the gear lever a notch up / down, A (Xbox B) or the left stick's click blows the whistle, and the right
-stick looks around.
+Xbox pad) move the gear lever a notch up / down, A (Xbox B) blows the whistle for as long as it is held, the left stick
+pushed left or right slides the rail switch at a fork, and the right stick looks around.
 Testing the camera (PC, numpad): 4 / 6 turn the view about what the camera looks at, 8 / 2 tilt it, 7 / 9 closer /
 farther, 1 / 3 and - / + move it, 5 back to the game's view. (The game still draws only what its own camera sees, and
 the stylus still aims with the game's camera.)

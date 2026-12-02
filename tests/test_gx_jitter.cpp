@@ -259,6 +259,29 @@ Scenario turn_round(V3 origin, double speed, bool empty_middle = false) {
     };
 }
 
+// The view turned low round the train (the camera close behind Link, below the top of the train, looking a little
+// up): 150 degrees in 1.5 s, eased, the train going straight at `speed` units a VBlank. The train is low in the
+// picture and the middle shows only the distance (a ring of hills 100 units away, at the height of the view's centre),
+// so what is in the middle of the picture is 100 units away while the camera turns about the train, 3 units away. (In
+// the game: the camera low and towards the south-west in the forest realm, the train at a depth of 1 and the
+// distance at 90 to 145.)
+Scenario turn_low(V3 origin, double speed) {
+    return [=](double tau) {
+        State s;
+        const V3 train = origin + V3{0, 0, -speed * tau};
+        s.objects.push_back({train, 0, 0.7});
+        const double yaw = 150 * kPi / 180 * smoothstep(20, 110, tau), up = 4 * kPi / 180;
+        const V3 back{std::sin(yaw), 0, std::cos(yaw)};
+        s.eye = train + V3{0, 0.3, 0} + back * 3;
+        s.target = s.eye + V3{-back.x * std::cos(up), std::sin(up), -back.z * std::cos(up)} * 10;
+        for (int k = 0; k < 36; k++) {
+            const V3 dir{std::sin(k * kPi / 18), 0, std::cos(k * kPi / 18)};
+            s.objects.push_back({origin + dir * 100 + V3{0, 0.3 + 100 * std::tan(up) - 3, 0}, 0, 3});
+        }
+        return s;
+    };
+}
+
 // The train goes straight for 20 VBlanks, then round a curve of radius `r` to the right, at `speed` units a VBlank;
 // the camera behind it follows its heading with a lag of `lag` VBlanks (first order).
 Scenario curve(V3 origin, double speed, double r, double lag) {
@@ -446,6 +469,7 @@ int main() {
         {"turning round the standing train", [](V3 o) { return turn_round(o, 0); }},
         {"turning round the moving train", [](V3 o) { return turn_round(o, 0.25); }},
         {"turning, the middle of the picture empty", [](V3 o) { return turn_round(o, 0.25, true); }},
+        {"turning low, the train low in the picture", [](V3 o) { return turn_low(o, 0.25); }},
         {"a curve, the camera following", [](V3 o) { return curve(o, 0.5, 30, 20); }},
         {"a curve at full speed (5 units a scene)", [](V3 o) { return curve(o, 2.5, 80, 20); }},
     };

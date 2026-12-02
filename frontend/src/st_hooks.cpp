@@ -101,6 +101,8 @@ extern "C" int st_pad_a_tap(NtrCpu* c);
 extern "C" int st_pad_roll(NtrCpu* c);
 extern "C" int st_pad_by(NtrCpu* c);
 extern "C" int st_train_speed(NtrCpu* c);
+extern "C" void st_train_update(NtrCpu* c);  // (below)
+extern "C" int st_train_look(NtrCpu* c);      // (below)
 
 // ITCM 0x01FFBD70: OS_IrqHandler.
 extern "C" void st_os_irq_handler(NtrCpu* c) { ntr::nitro::irq_handler(c, A->os_irq_table, A->os_irq_handler_thread_switch); }
@@ -148,6 +150,8 @@ void* find_hook(const char* name) {
         {"st_pad_roll", reinterpret_cast<void*>(&st_pad_roll)},
         {"st_pad_by", reinterpret_cast<void*>(&st_pad_by)},
         {"st_train_speed", reinterpret_cast<void*>(&st_train_speed)},
+        {"st_train_update", reinterpret_cast<void*>(&st_train_update)},
+        {"st_train_look", reinterpret_cast<void*>(&st_train_look)},
         {"ntr_nitro_save_context", reinterpret_cast<void*>(&ntr_nitro_save_context)},
         {"ntr_nitro_load_context", reinterpret_cast<void*>(&ntr_nitro_load_context)},
         {"ntr_nitro_init_context", reinterpret_cast<void*>(&ntr_nitro_init_context)},
@@ -179,6 +183,35 @@ namespace {
 constexpr uint32_t kTrainControlsState = 0x02138F00, kTrainControlsStateEnd = 0x02139000;
 constexpr uint32_t kHeapUsed = 0x5544;  // NitroSDK's expanded heap: a used block's header ('UD'), 0x10 before it
 constexpr uint32_t kNotch = 0x1FC;      // the gear lever: 3 full speed, 2 slow, 1 neutral, 0 reverse
+constexpr int32_t kWhistlePull = 8;     // the whistle cord pulled all the way down (st_train_update)
+// The rail switch (st_train_update): the train's switch object (the train + 0x10) and the game's own functions for it,
+// as its touch screen code (overlay 26 0x020DB2A4) calls them when the handle is slid. Europe revision 0.
+constexpr uint32_t kSwitch = 0x10;           // the train's switch object
+constexpr uint32_t kSwitchFork = 0x1C4;      // ...the fork ahead (< 0: none, and no handle shown; 0x020FA358)
+constexpr uint32_t kSwitchIsRight = 0x020FA73C;  // (switch) -> set to the right, as the screen shows it
+constexpr uint32_t kSwitchFlip = 0x020EEA18;     // (switch): the other way (its + 0x3C: 1 <-> 3)
+constexpr uint32_t kSwitchApply = 0x020FA920;    // (switch): the fork's points follow it (nothing without a fork)
+constexpr uint32_t kPlaySound = 0x0206DB44;      // (0x020B5214, sound)
+constexpr uint32_t kSoundSwitch = 0x9017;        // ...the handle's click
+// The view (st_train_look): the train's camera, its state while it turns back behind the train by itself (the game asks
+// for it, 0x021419C8 bit 0; not turned by a touch then) and its targets' setters (they keep them in its bounds; the
+// camera eases towards them, 0x02130928). Europe revision 0.
+constexpr uint32_t kCameraState = 0x0C, kCameraRecentring = 0x021419A8;
+constexpr uint32_t kCameraPitch = 0x66, kCameraYaw = 0x68;  // (s16) the targets
+constexpr uint32_t kCameraSetPitch = 0x02130740, kCameraSetYaw = 0x02130780;
+
+// Calls one of the game's functions from a hook, as a call from there would (r0, r1 its arguments), and gives back its
+// r0; the hook's registers are kept.
+uint32_t call_game(NtrCpu* c, uint32_t fn, uint32_t r0, uint32_t r1 = 0) {
+    uint32_t saved[16];
+    std::memcpy(saved, c->r, sizeof saved);
+    c->r[13] = (saved[13] - 64) & ~7u;
+    c->r[0] = r0, c->r[1] = r1;
+    ntr_call(c, fn);
+    const uint32_t ret = c->r[0];
+    std::memcpy(c->r, saved, sizeof saved);
+    return ret;
+}
 std::array<uint32_t, 8> g_trains{};     // the train controls objects (live, and dead copies), while on the train
 int g_train_count = 0;
 int g_train_scan = 0;
@@ -245,4 +278,47 @@ void st_train_tick(NtrCpu* c) {
         const int want = std::clamp(notch + step, 0, 3);
         if (want != notch) ntr_wr32(c, obj + kNotch, uint32_t(want));
     }
+}
+
+// Overlay 26 0x020E79F4 (r0 = the train, r1 = how far its whistle cord is pulled: 0 to 8), `before`: the game's own,
+// every frame on the train (from its update, 0x020DA83C), with the cord's pull from the stylus (0: let go). It keeps
+// the pull (+ 0x33C) and counts the frames it is held (+ 0x338: from 150 on, -1, the cord given up until it is let
+// go), and the train whistles while it is pulled, the louder the farther (a stylus: 3, 6, then 8 from y 45 down).
+// The train's gamepad controls (st_train.hpp, Train controls "Gamepad") that are the game's own functions, done here,
+// in the train's update, with the live train in r0 (not a dead copy in the heap):
+// - the whistle button held: the cord pulled all the way, for as long;
+// - the rail switch asked to the left or right: with a fork ahead and the switch set the other way, it is flipped
+//   and the fork's points follow, with the handle's click, as the game does when the handle is slid that way.
+// Europe revision 0 only (with the rest of the train's controls).
+extern "C" void st_train_update(NtrCpu* c) {
+    const int rail = st::train::rail_switch.exchange(0);
+    if (A != &kEur || !st::train::active.load()) return;
+    if (st::train::whistle.load() && int32_t(c->r[1]) < kWhistlePull) c->r[1] = uint32_t(kWhistlePull);
+    const uint32_t sw = c->r[0] + kSwitch;
+    if (rail == 0 || c->r[0] - 0x02000000u >= 0x400000u || int32_t(ntr_rd32(c, sw + kSwitchFork)) < 0) return;
+    const bool right = call_game(c, kSwitchIsRight, sw) != 0;
+    if (right == (rail > 0)) return;
+    call_game(c, kSwitchFlip, sw);
+    call_game(c, kSwitchApply, sw);
+    call_game(c, kPlaySound, 0x020B5214, kSoundSwitch);
+}
+
+// Overlay 26 0x02130690 (r0 = the train's camera, r1 = the touch: + 12 down, + 14 x, + 16 y), `instead`: the camera's
+// touch handler, called by the train's touch screen code (0x020DE1C0) at each of its updates. While the picture is
+// touched (and the camera is not turning back by itself) it turns the view's targets by the touch's distance from the
+// screen's middle: the yaw by -5 * (x - 128), the pitch by 5 * (y - 96). Let go, the view stays where it was turned.
+// The right stick (st_train.hpp, view_x / view_y) does it here as a touch that far out would, through the same setters:
+// up to 100 across and 65 up and down, as far as the stick's touch reached before (to the left of the lever and the
+// cord, below the timer, above the bar).
+extern "C" int st_train_look(NtrCpu* c) {
+    const int x = st::train::view_x.load(), y = st::train::view_y.load();
+    if (A != &kEur || (x == 0 && y == 0) || !st::train::active.load()) return 0;
+    const uint32_t cam = c->r[0], touch = c->r[1];
+    if (cam - 0x02000000u >= 0x400000u || ntr_rd32(c, cam + kCameraState) == kCameraRecentring) return 0;
+    if (touch - 0x02000000u < 0x400000u && ntr_rd8(c, touch + 12) != 0) return 0;  // (a finger first)
+    const int dx = x * 100 / 1000, dy = y * 65 / 1000;
+    const int pitch = int16_t(ntr_rd16(c, cam + kCameraPitch)), yaw = int16_t(ntr_rd16(c, cam + kCameraYaw));
+    call_game(c, kCameraSetPitch, cam, uint32_t(pitch + dy * 5));
+    call_game(c, kCameraSetYaw, cam, uint32_t(yaw + ((dx * -0x5000) >> 12)));
+    return 1;
 }
