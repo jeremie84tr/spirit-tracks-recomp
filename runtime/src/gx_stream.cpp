@@ -19,6 +19,8 @@ void (*FfccOamHook)(void*, int, u16*) = nullptr;
 void* FfccOamHookContext = nullptr;
 }  // namespace melonDS
 
+extern "C" int ffcc_join_split;  // (third_party/CMakeLists.txt: two-screen 3D's projections joined into one view)
+
 namespace ntr::gx {
 
 namespace {
@@ -106,6 +108,7 @@ Streams::Streams(melonDS::GPU3D& gpu3d) : g_(gpu3d) {
     melonDS::FfccGxVBlankHook = &Streams::vblank_hook;
     melonDS::FfccOamHookContext = this;
     melonDS::FfccOamHook = &Streams::oam_hook;
+    focus_log_ = std::getenv("ST_FOCUS_LOG") != nullptr;
     if (const char* env = std::getenv("ST_GX_TRACE")) {
         unsigned long long from = 0, to = 0;
         if (std::sscanf(env, "%llu-%llu", &from, &to) == 2 && to >= from) {
@@ -249,6 +252,7 @@ void Streams::on_vblank(bool flushed) {
             }
         }
     }
+    if (have_prev_ && flushed && find_focus) update_focus(prev_, scene);
     if (have_prev_) {
         if (probe) add_probe(prev_, scene);
         if (dump_at_vblank && scene.vblank >= dump_at_vblank) {
@@ -498,31 +502,105 @@ void Streams::set_view(const View& v) {
     view_ = v;
 }
 
+void Streams::update_focus(const Scene& prev, const Scene& scene) {
+    // Compared with the scene before on the same screen: with 3D on both screens, scenes alternate between them. Shown
+    // as one view (the projections joined: ffcc_join_split counts them), each screen's picture is half of it, and the
+    // point is both screens'. (Scene::swap, engine A on the top screen, is the lower half: the views are joined as the
+    // game's projections place them.)
+    const bool joined = prev.swap != scene.swap && ffcc_join_split != focus_split_seen_;
+    focus_split_seen_ = ffcc_join_split;
+    Focus& f = focus_[scene.swap ? 1 : 0];
+    f.age = std::min(f.age + 1, 1000);
+    const double half = scene.swap ? 0.5 : 0.0;
+    double hu = f.age <= kFocusHold ? f.u : 0.5, hv = f.age <= kFocusHold ? f.v : 0.55;  // (what it follows)
+    if (joined) hu = 0.5 + (hu - 0.5) * 2, hv = (hv - half) * 2;
+    std::string why;
+    double u = 0, v = 0;
+    const bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr);
+    f.last = scene.entries;
+    if (found) {
+        if (joined) u = 0.5 + (u - 0.5) / 2, v = half + v / 2;
+        const auto apart = [](double x0, double y0, double x1, double y1) { return std::hypot((x0 - x1) * 1.5, y0 - y1); };
+        if (f.age > kFocusHold || apart(u, v, f.u, f.v) < kFocusFar) {
+            f.u = u, f.v = v, f.age = 0, f.pending = 0;  // (the same object, or nothing followed)
+        } else {
+            f.pending = f.pending > 0 && apart(u, v, f.pu, f.pv) < kFocusFar ? f.pending + 1 : 1;
+            f.pu = u, f.pv = v;
+            if (f.pending >= kFocusConfirm) f.u = u, f.v = v, f.age = 0, f.pending = 0;
+        }
+    } else {
+        f.pending = 0;
+    }
+    const bool held = f.age <= kFocusHold;
+    f.su += ((held ? f.u : 0.5) - f.su) * kFocusGlide;
+    f.sv += ((held ? f.v : 0.55) - f.sv) * kFocusGlide;
+    if (joined) {  // (one view: both screens' scenes follow the same point)
+        Focus& o = focus_[scene.swap ? 0 : 1];
+        std::vector<Entry> keep = std::move(o.last);
+        o = f;
+        o.last = std::move(keep);
+    }
+    if (focus_log_)
+        log("focus: vb %llu, screen %d%s: %s, at %.2f,%.2f\n%s", (unsigned long long)vblanks_, int(scene.swap),
+            joined ? " (joined)" : "", found ? "found" : "nothing moves", f.su, f.sv, why.c_str());
+}
+
 void Streams::check_cut(const Scene& prev, const Scene& scene) {
     if (prev.swap != scene.swap || !camera_cut(prev.entries, scene.entries)) return;
     const double place = same_place(prev.entries, scene.entries);
     Camera from, to;
-    if (place < 0.15 || !scene_camera(prev.entries, from) || !scene_camera(scene.entries, to)) {
-        if (tracing())
-            std::fprintf(trace_, "vb %llu: camera cut, not smoothed (%.0f%% of the objects in the same place)\n",
-                         (unsigned long long)vblanks_, place * 100);
-        log("gx: camera cut at VBlank %llu, not smoothed (%.0f%% of the objects in the same place)\n",
-            (unsigned long long)vblanks_, place * 100);
-        cut_.on = false;
-        return;
-    }
+    const bool cams = scene_camera(prev.entries, from) && scene_camera(scene.entries, to);
+    double turn = 0, moved = 0;
+    if (!cams || !camera_change(from, to, turn, moved)) turn = moved = std::nan("");
     double from_depth = middle_depth_of(prev.entries), to_depth = middle_depth_of(scene.entries);
     if (std::isnan(from_depth)) from_depth = -12;
     if (std::isnan(to_depth)) to_depth = from_depth;
+    if (place < 0.15 || !cams) {
+        if (tracing())
+            std::fprintf(trace_, "vb %llu: camera cut, not smoothed (%.0f%% of the objects in the same place)\n",
+                         (unsigned long long)vblanks_, place * 100);
+        log("gx: camera cut at VBlank %llu, not smoothed (%.0f%% of the objects in the same place; turn %.0f deg, "
+            "eye moved %.1f, depth %.1f -> %.1f)\n",
+            (unsigned long long)vblanks_, place * 100, turn, moved, -from_depth, -to_depth);
+        cut_.on = false;
+        return;
+    }
     // (A cut during a transition: from where that one is now.)
     if (cut_.on) from = cut_.last, from_depth = cut_.last_depth;
+    // Best, the camera keeps aiming at what it looks at, its eye and that point each in a straight line (a camera move
+    // as filmed). Not when that point would pass by the eye (a turn about the same spot): then, as below.
+    cut_.look = camera_look_fits(from, from_depth, to, to_depth);
+    if (cut_.look) {
+        cut_.on = true;
+        cut_.start = vblanks_;
+        cut_.from = from;
+        cut_.from_depth = from_depth;
+        cut_.to_depth = to_depth;
+        log("gx: camera cut at VBlank %llu smoothed, aimed (%.0f%% of the objects in the same place; turn %.0f deg, eye "
+            "moved %.1f, depth %.1f -> %.1f)\n",
+            (unsigned long long)vblanks_, place * 100, turn, moved, -from_depth, -to_depth);
+        return;
+    }
+    // Both turn about the nearer of the two depths: with the points looked at far apart (a close-up of the cab, 0.6
+    // ahead, then the train 27 ahead, turned 166 degrees), moving from one pivot to the other while turning swung the
+    // eye out wide around the train. The end is still the game's camera exactly, whatever the depth.
+    if (std::fabs(to_depth) < std::fabs(from_depth)) from_depth = to_depth;
+    else to_depth = from_depth;
+    // A far turn goes straight from one eye to the other instead: turning about a point looked at swung the eye round
+    // it, across the scene (the train leaving the Tower of Spirits: 135 degrees, 146, 163). The pivot comes in to the
+    // eye between 60 and 120 degrees (depth 0: the eye in a straight line, the view turning along the shortest arc).
+    if (!std::isnan(turn)) {
+        const double k = std::clamp((120.0 - turn) / 60.0, 0.0, 1.0);
+        from_depth *= k, to_depth *= k;
+    }
     cut_.on = true;
     cut_.start = vblanks_;
     cut_.from = from;
     cut_.from_depth = from_depth;
     cut_.to_depth = to_depth;
-    log("gx: camera cut at VBlank %llu smoothed (%.0f%% of the objects in the same place)\n",
-        (unsigned long long)vblanks_, place * 100);
+    log("gx: camera cut at VBlank %llu smoothed (%.0f%% of the objects in the same place; turn %.0f deg, eye moved "
+        "%.1f, depth %.1f -> %.1f)\n",
+        (unsigned long long)vblanks_, place * 100, turn, moved, -from_depth, -to_depth);
     if (tracing())
         std::fprintf(trace_, "vb %llu: camera cut smoothed (%.0f%% of the objects in the same place)\n",
                      (unsigned long long)vblanks_, place * 100);
@@ -542,7 +620,8 @@ std::vector<Entry> Streams::viewed(const std::vector<Entry>& e) {
             cut_.on = false;
         } else {
             const double ease = s * s * (3 - 2 * s);  // (smoothstep: starts and ends gently)
-            const Camera want = camera_between(cut_.from, cut_.from_depth, game, cut_.to_depth, ease);
+            const Camera want = cut_.look ? camera_look_between(cut_.from, cut_.from_depth, game, cut_.to_depth, ease)
+                                          : camera_between(cut_.from, cut_.from_depth, game, cut_.to_depth, ease);
             cut_.last = want;
             cut_.last_depth = cut_.from_depth + (cut_.to_depth - cut_.from_depth) * ease;
             double rot[3][3], move[3];

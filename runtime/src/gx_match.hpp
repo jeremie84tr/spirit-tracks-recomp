@@ -75,6 +75,15 @@ double same_place(const std::vector<Entry>& a, const std::vector<Entry>& b);
 // A camera `s` (0 to 1) of the way from `a` to `b`, each turning about the point it looks at (straight ahead at view
 // depth `depth_a` / `depth_b`): the rotation along the shortest arc, the point looked at and its depth in straight lines.
 Camera camera_between(const Camera& a, double depth_a, const Camera& b, double depth_b, double s);
+// A camera `s` of the way from `a` to `b` that keeps looking at what they look at: the eye in a straight line, the point
+// looked at (`depth_a` / `depth_b` ahead) in a straight line, aimed at it, its up from the rotation along the shortest arc.
+Camera camera_look_between(const Camera& a, double depth_a, const Camera& b, double depth_b, double s);
+// Whether camera_look_between suits a transition: the point looked at stays well ahead of the eye all along (not a
+// turn about the same spot, where it would pass through the eye and the view would flip).
+bool camera_look_fits(const Camera& a, double depth_a, const Camera& b, double depth_b);
+// How far the camera turns from `a` to `b` (degrees, the shortest arc) and how far its eye moves (world units).
+// False when either has no rotation to read.
+bool camera_change(const Camera& a, const Camera& b, double& turn, double& moved);
 // The view-space transform that makes `game` into `want` (for apply_view: p game rot + move = p want).
 void view_from(const Camera& game, const Camera& want, double rot[3][3], double move[3]);
 
@@ -138,6 +147,12 @@ std::vector<size_t> entry_map(const std::vector<Entry>& a, const std::vector<Ent
 // four frames in a row (the previous blend, `a`, this blend, `b`) should take steps of the same size: a "smooth" line
 // gives how far they are from it (the change in step, in screen pixels: 0.1 is a tenth of a pixel), and the draws
 // worst at it. `this_out` gets where this blend drew each draw of `b`, for the next call.
+// The depth of field's focus in `b`: the solid object that moved in the world since `a` (the camera's own moves taken
+// out) nearest the middle of the picture, keeping to the one near (held_u, held_v) if it still moves. As u, v on the
+// picture (0-1, y down). False when nothing moves. `why`: each candidate, for a log.
+bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
+                  double& v, std::string* why = nullptr);
+
 std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
                         double t, const std::vector<char>& why, double threshold,
                         const std::vector<double>* prev_out = nullptr, std::vector<double>* this_out = nullptr);

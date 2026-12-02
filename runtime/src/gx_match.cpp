@@ -1341,6 +1341,89 @@ std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// What moves (the depth of field's focus)
+
+namespace {
+
+// A chunk as seen: where it stands in the world (its first draw's origin, the camera taken out), the middle of its draws
+// in front of the eye on the picture (0-1, y down) and their depth (units ahead), and whether all of them are solid
+// (opaque, not shadows: smoke and steam drift, they are not what the camera follows).
+struct Spot {
+    bool placed = false, seen = false, solid = true;
+    std::array<double, 3> at{};
+    double u = 0, v = 0, depth = 0;
+};
+
+std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c) {
+    std::vector<Spot> out(c.size());
+    const size_t cam = camera_load(e);
+    Affine cm, ci;
+    const bool world = cam != SIZE_MAX && cam + size_t(entry_count(e[cam].op)) <= e.size() && read_affine(e, cam, cm) &&
+                       inverse(cm, ci);
+    std::vector<int> n(c.size(), 0);
+    for (const Draw& d : draws(e)) {
+        const auto it = std::upper_bound(c.begin(), c.end(), d.index, [](size_t i, const Chunk& x) { return i < x.first; });
+        if (it == c.begin()) continue;
+        const size_t k = size_t(it - c.begin()) - 1;
+        Spot& s = out[k];
+        if (world && !s.placed) {
+            std::array<double, 3> w = vec_mul({d.pos[3][0], d.pos[3][1], d.pos[3][2]}, ci.r);
+            for (int j = 0; j < 3; j++) w[size_t(j)] += ci.t[size_t(j)];
+            s.at = w, s.placed = true;
+        }
+        if (((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3) s.solid = false;
+        if (d.w <= 0) continue;
+        s.u += d.x / 256.0, s.v += d.y / 192.0, s.depth += -d.view[2], ++n[k];
+    }
+    for (size_t k = 0; k < c.size(); k++)
+        if (n[k]) out[k].seen = true, out[k].u /= n[k], out[k].v /= n[k], out[k].depth /= n[k];
+    return out;
+}
+
+}  // namespace
+
+bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
+                  double& v, std::string* why) {
+    const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
+    const std::vector<Spot> sa = spots(a, ca), sb = spots(b, cb);
+    const auto pairs = chunk_pairs(a, b, ca, cb);
+    // What most of the scene does (the median move): the camera's own, where the camera load does not carry all of it
+    // (a camera that follows the train, placed by another matrix). What moves is what does otherwise.
+    std::array<double, 3> common{};
+    {
+        std::array<std::vector<double>, 3> d;
+        for (const auto& [i, j] : pairs)
+            if (sa[i].placed && sb[j].placed)
+                for (size_t k = 0; k < 3; k++) d[k].push_back(sb[j].at[k] - sa[i].at[k]);
+        if (d[0].empty()) return false;
+        for (size_t k = 0; k < 3; k++) {
+            std::nth_element(d[k].begin(), d[k].begin() + long(d[k].size() / 2), d[k].end());
+            common[k] = d[k][d[k].size() / 2];
+        }
+    }
+    double best = 1e9;
+    for (const auto& [i, j] : pairs) {
+        const Spot &x = sa[i], &y = sb[j];
+        if (!x.placed || !y.placed || !y.seen || !y.solid || y.depth < 1) continue;
+        if (y.u < 0.05 || y.u > 0.95 || y.v < 0.08 || y.v > 0.92) continue;
+        double moved = 0;
+        for (size_t k = 0; k < 3; k++) moved = std::max(moved, std::abs(y.at[k] - x.at[k] - common[k]));
+        // (Moved across the view: a fraction of its distance. Not by half a unit or more: another object.)
+        if (moved / y.depth < 0.002 || moved >= 0.5) continue;
+        double score = std::hypot((y.u - 0.5) * 1.5, y.v - 0.5);
+        if (std::hypot((y.u - held_u) * 1.5, y.v - held_v) < 0.08) score -= 0.1;  // (what it followed: keep it)
+        if (why) {
+            char line[160];
+            std::snprintf(line, sizeof line, "  chunk %zu at %.2f,%.2f depth %.1f moved %.3f score %.2f\n", j, y.u, y.v,
+                          y.depth, moved, score);
+            *why += line;
+        }
+        if (score < best) best = score, u = y.u, v = y.v;
+    }
+    return best < 1e9;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Cameras (transitions between shots)
 
 namespace {
@@ -1421,6 +1504,105 @@ Camera camera_between(const Camera& a, double depth_a, const Camera& b, double d
         for (int j = 0; j < 3; j++) c.r[i][j] = r[size_t(i)][size_t(j)];
     c.t[0] = -pr[0], c.t[1] = -pr[1], c.t[2] = depth - pr[2];
     return c;
+}
+
+namespace {
+
+// A camera's eye and the point it looks at, `depth` ahead (depth < 0: the DS looks down -z), in the world.
+bool eye_and_target(const Camera& c, double depth, std::array<double, 3>& eye, std::array<double, 3>& target) {
+    Mat3 inv;
+    if (!invert(to_mat3(c.r), inv)) return false;
+    eye = vec_mul({-c.t[0], -c.t[1], -c.t[2]}, inv);
+    const std::array<double, 3> f = vec_mul({0, 0, 1}, inv);
+    for (size_t k = 0; k < 3; k++) target[k] = eye[k] + depth * f[k];
+    return true;
+}
+
+double length(const std::array<double, 3>& v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
+}  // namespace
+
+bool camera_look_fits(const Camera& a, double depth_a, const Camera& b, double depth_b) {
+    std::array<double, 3> ea, ta, eb, tb;
+    if (!eye_and_target(a, depth_a, ea, ta) || !eye_and_target(b, depth_b, eb, tb)) return false;
+    const double near = std::min(std::fabs(depth_a), std::fabs(depth_b));
+    if (near < 2) return false;
+    // The point looked at must stay well ahead of the eye all along (a turn about the same spot brings it through it).
+    for (int i = 0; i <= 32; i++) {
+        const double s = i / 32.0;
+        std::array<double, 3> d;
+        for (size_t k = 0; k < 3; k++) d[k] = (tb[k] - eb[k]) * s + (ta[k] - ea[k]) * (1 - s);
+        if (length(d) < 0.5 * near) return false;
+    }
+    return true;
+}
+
+Camera camera_look_between(const Camera& a, double depth_a, const Camera& b, double depth_b, double s) {
+    std::array<double, 3> ea, ta, eb, tb;
+    const Mat3 ra = to_mat3(a.r), rb = to_mat3(b.r);
+    Mat3 qa, qb;
+    if (!eye_and_target(a, depth_a, ea, ta) || !eye_and_target(b, depth_b, eb, tb) || !rotation_of(ra, qa) ||
+        !rotation_of(rb, qb) || det(qa) < 0 || det(qb) < 0)
+        return camera_between(a, depth_a, b, depth_b, s);
+    std::array<double, 3> eye, target;
+    for (size_t k = 0; k < 3; k++) eye[k] = ea[k] + (eb[k] - ea[k]) * s, target[k] = ta[k] + (tb[k] - ta[k]) * s;
+    // The up of the rotation along the shortest arc, square to the new line of sight.
+    Quat pa = to_quat(qa), pb = to_quat(qb);
+    double dot = pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3];
+    if (dot < 0) {
+        for (double& v : pb) v = -v;
+        dot = -dot;
+    }
+    Quat q;
+    if (dot > 0.9999) {
+        for (size_t i = 0; i < 4; i++) q[i] = pa[i] + (pb[i] - pa[i]) * s;
+    } else {
+        const double half = std::acos(std::min(1.0, dot)), sn = std::sin(half);
+        for (size_t i = 0; i < 4; i++) q[i] = pa[i] * std::sin((1 - s) * half) / sn + pb[i] * std::sin(s * half) / sn;
+    }
+    const double ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (double& v : q) v /= ql;
+    const Mat3 qs = from_quat(q);
+    // Columns of the rotation: the camera's x, y and z axes in the world (p r: the view's z is p . column 2).
+    // (+z: towards the point looked at when its depth is positive, away from it when negative, as the DS's -z ahead)
+    std::array<double, 3> z{target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]};
+    const double zl = length(z);
+    if (zl < 1e-6) return camera_between(a, depth_a, b, depth_b, s);
+    const double side = depth_a + (depth_b - depth_a) * s >= 0 ? 1.0 : -1.0;
+    for (double& v : z) v *= side / zl;
+    std::array<double, 3> y{qs[0][1], qs[1][1], qs[2][1]};
+    const double yz = y[0] * z[0] + y[1] * z[1] + y[2] * z[2];
+    for (size_t k = 0; k < 3; k++) y[k] -= yz * z[k];
+    const double yl = length(y);
+    if (yl < 1e-6) return camera_between(a, depth_a, b, depth_b, s);
+    for (double& v : y) v /= yl;
+    const std::array<double, 3> x{y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]};
+    Mat3 look{};
+    for (size_t k = 0; k < 3; k++) look[k][0] = x[k], look[k][1] = y[k], look[k][2] = z[k];
+    // The rest (scale) of each camera's matrix in straight lines, as camera_between does.
+    const Mat3 sa = mul(ra, transpose(qa)), sb = mul(rb, transpose(qb));
+    Mat3 st{};
+    for (size_t i = 0; i < 3; i++)
+        for (size_t j = 0; j < 3; j++) st[i][j] = sa[i][j] + (sb[i][j] - sa[i][j]) * s;
+    const Mat3 r = mul(st, look);
+    const std::array<double, 3> er = vec_mul(eye, r);
+    Camera c;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) c.r[i][j] = r[size_t(i)][size_t(j)];
+    c.t[0] = -er[0], c.t[1] = -er[1], c.t[2] = -er[2];
+    return c;
+}
+
+bool camera_change(const Camera& a, const Camera& b, double& turn, double& moved) {
+    const Mat3 ra = to_mat3(a.r), rb = to_mat3(b.r);
+    Mat3 ia, ib, qa, qb;
+    if (!invert(ra, ia) || !invert(rb, ib) || !rotation_of(ra, qa) || !rotation_of(rb, qb)) return false;
+    const Quat pa = to_quat(qa), pb = to_quat(qb);
+    const double dot = std::fabs(pa[0] * pb[0] + pa[1] * pb[1] + pa[2] * pb[2] + pa[3] * pb[3]);
+    turn = 2 * std::acos(std::min(1.0, dot)) * 180 / 3.14159265358979323846;
+    const std::array<double, 3> ea = vec_mul({-a.t[0], -a.t[1], -a.t[2]}, ia), eb = vec_mul({-b.t[0], -b.t[1], -b.t[2]}, ib);
+    moved = std::sqrt((ea[0] - eb[0]) * (ea[0] - eb[0]) + (ea[1] - eb[1]) * (ea[1] - eb[1]) + (ea[2] - eb[2]) * (ea[2] - eb[2]));
+    return true;
 }
 
 void view_from(const Camera& game, const Camera& want, double rot[3][3], double move[3]) {

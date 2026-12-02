@@ -1,9 +1,9 @@
 // The Legend of Zelda: Spirit Tracks -- native recomp, the program (PC and Android).
 //
 // One window showing one DS screen at a time (the touch screen by default), scaled to fit at the DS's aspect ratio
-// (black bars, never cropped). The mouse or a finger is the stylus. Microphone: hold M (or click the right stick) for
-// generated noise, or N / BLOW for the bundled blow sample. Lid: hold C to close the DS. F1 or Esc opens the menu (PC);
-// the Android app has its own (StMenu).
+// (black bars, never cropped). The mouse or a finger is the stylus. Microphone: hold M or BLOW (or click the right
+// stick) to blow (on the Spirit Flute, with the stylus held on it), N for the bundled recording. Lid: hold C to close.
+// F1 or Esc opens the menu (PC); the Android app has its own (StMenu).
 // Save states: 12 slots in <data>/states (slot-NN.state, .png both screens when taken, .txt when); F5 saves to the slot
 // chosen in the menu, F8 loads it. The cartridge save (the game's own saving) is never touched by them.
 // Continue: quitting (and on the phone, going to the background) first writes a "resume" state (resume.state, .png,
@@ -69,6 +69,7 @@
 #include "st_train.hpp"
 #include "st_hooks.hpp"
 #include "st_text.hpp"
+#include "st_voice.hpp"
 #include "png.hpp"
 #include "gl_present.hpp"
 #include "button_map.hpp"
@@ -131,7 +132,8 @@ std::atomic<bool> map_hidden{false};
 std::atomic<int> map_dy{0};
 }  // namespace st::pad
 
-extern "C" int ffcc_join_screens;  // (melonDS, third_party/CMakeLists.txt: two-screen 3D shown joined)
+extern "C" int ffcc_join_screens;  // (melonDS, third_party/CMakeLists.txt: two-screen 3D, a split view drawn whole)
+extern "C" int ffcc_join_split;    // (the same: the projections changed so, counted)
 
 namespace {
 
@@ -393,7 +395,7 @@ ntr::VideoSettings video_for(const Settings& s) {
 }
 
 // ---- --input-script: scripted input and screenshots for unattended tests --------------------------------------------
-//   <frame> press A+Up [frames]   <frame> touch x,y [frames]   <frame> blow [frames]   <frame> shot file.png
+//   <frame> press A+Up [frames]   <frame> touch x,y [frames]   <frame> blow [frames] (blowsample: the sample)   <frame> shot file.png
 //   <frame> savestate N   <frame> loadstate N   <frame> quit
 //   <frame> view yaw pitch x y dolly   (testing the camera: a view of our own, Runtime::set_view_offset; all 0: off)
 struct ScriptStep {
@@ -401,8 +403,10 @@ struct ScriptStep {
     uint32_t buttons = 0;
     int tx = -1, ty = -1;
     std::string shot;
+    std::string window_shot;  // winshot PATH: the window as shown (layout, bars), not the DS screens
     bool quit = false;
     bool blow = false;  // the microphone hears blowing
+    bool blow_sample = false;  // blowsample: the microphone hears the bundled blow sample
     bool view = false;  // view yaw pitch x y dolly
     std::array<double, 5> camera{};
     int save_slot = 0, load_slot = 0;  // savestate N / loadstate N
@@ -433,8 +437,8 @@ bool load_script(const fs::path& p, std::vector<ScriptStep>& out, std::string& e
         ss >> cmd;
         if (cmd == "quit") {
             s.quit = true;
-        } else if (cmd == "blow") {
-            s.blow = true;
+        } else if (cmd == "blow" || cmd == "blowsample") {
+            (cmd == "blow" ? s.blow : s.blow_sample) = true;
             uint64_t frames;
             if (ss >> frames) s.frames = frames;
         } else if (cmd == "savestate" || cmd == "loadstate") {
@@ -448,6 +452,8 @@ bool load_script(const fs::path& p, std::vector<ScriptStep>& out, std::string& e
                 if (!(ss >> v)) return error = p.string() + ":" + std::to_string(n) + ": view needs yaw pitch x y dolly", false;
         } else if (cmd == "shot") {
             std::getline(ss >> std::ws, s.shot);
+        } else if (cmd == "winshot") {
+            std::getline(ss >> std::ws, s.window_shot);
         } else if (cmd == "press" || cmd == "touch") {
             ss >> arg;
             if (cmd == "press") {
@@ -593,6 +599,8 @@ public:
     // background (not in scripted test runs).
     void set_resume(bool continue_at_start, bool resume) { continue_ = continue_at_start, resume_ = resume; }
     void set_gl(st::GlPresenter* gl) { gl_ = gl; }
+    uint64_t voice_heard_ = 0;  // the last frame a recorded line was playing (ST_CUTSCENE's skipping)
+    uint64_t text_drawn_ = 0, letters_seen_ = 0;  // ...and the last frame a letter was drawn
 
     bool on_frame(const ntr::Frame& frame) override {
         const uint64_t f = ++frames_;
@@ -626,6 +634,7 @@ public:
             if (st.frame == f) {
                 if (st.quit) quit = true;
                 if (!st.shot.empty()) shot(st.shot);
+                if (!st.window_shot.empty()) window_shot_ = st.window_shot;
                 if (st.save_slot) s_.state_save = st.save_slot;
                 if (st.load_slot) s_.state_load = st.load_slot;
                 if (st.view) {
@@ -638,6 +647,7 @@ public:
                 if (f == st.frame) pressed |= st.buttons;
                 if (st.tx >= 0) touching = true, tx = st.tx, ty = st.ty;
                 if (st.blow) blow = true;
+                if (st.blow_sample) blow_sample = true;
             }
         }
         // Button actions (st_actions.hpp): the game's own code reads the player's buttons where it reads the stylus
@@ -701,6 +711,20 @@ public:
             if (!pad_play) held |= st::stick_dpad(sx, sy);
         } else {
             st::set_stick(0.0f, 0.0f);
+        }
+        // Debugging (ST_CUTSCENE, st_cutscene.cpp): the dialogues skip themselves - a tap in the middle of the touch
+        // screen and A, by turns, while Link is not free (never on the field, where A would talk to someone), and only
+        // once the text waits: no letter drawn for half a second (a tap while it is drawn would show it at once, and a
+        // recorded line would start late against the game's own timing) and no recorded line playing (st_voice.hpp)
+        // for a third of a second.
+        if (st::voice::speaking()) voice_heard_ = f;
+        if (const uint64_t n = st::voice::letters_drawn(); n != letters_seen_) letters_seen_ = n, text_drawn_ = f;
+        if (st::cutscene_autoskip() && !link_free && f > voice_heard_ + 20 && f > text_drawn_ + 30) {
+            const uint64_t ph = f % 12;
+            if (ph < 2) touching = true, tx = kW / 2, ty = kH / 2;
+            if (ph == 6) held |= ntr::KeyA, pressed |= ntr::KeyA;
+            if ((ph == 0 || ph == 6) && st::pad_debug())
+                std::fprintf(stderr, "pad: cutscene skip, %s (frame %llu)\n", ph ? "A" : "tap", (unsigned long long)f);
         }
         // The hooks get the player's buttons, then the game what Layout leaves it.
         st::set_buttons(held, pressed);
@@ -792,9 +816,14 @@ public:
     }
 
     void on_audio(const int16_t* samples, size_t frames) override {
-        if (!audio_ || unpaced_ || st::pad::unpaced.load() || s_.fast_forward.load()) return;
+        if (!audio_ || unpaced_ || st::pad::unpaced.load() || s_.fast_forward.load()) return st::voice::skip(frames);
         // Keep at most ~100 ms queued: if the output falls behind (a hitch), drop rather than lag.
-        if (SDL_GetAudioStreamQueued(audio_) > 48000 * 4 / 10) return;
+        if (SDL_GetAudioStreamQueued(audio_) > 48000 * 4 / 10) return st::voice::skip(frames);
+        if (st::voice::enabled()) {  // (the cutscenes' voice acting, mixed in: st_voice.hpp)
+            mixed_.assign(samples, samples + frames * 2);
+            st::voice::mix(mixed_.data(), frames);
+            samples = mixed_.data();
+        }
         SDL_PutAudioStreamData(audio_, samples, int(frames * 2 * sizeof(int16_t)));
     }
 
@@ -846,6 +875,7 @@ public:
         const int slot = load_slot_;
         load_slot_ = 0;
         if (ok) {
+            st::voice::reset();
             st::hd_text_reset();
             if (!load_hd_text_.empty()) st::hd_text_restore(load_hd_text_);
         }
@@ -979,7 +1009,15 @@ private:
         }
         dual_3d_ = extra > 0 && frame.gl_texture && (dual_run_ >= 4 || (dual_3d_ && dual_still_ < 3));
         st::set_dual_screen_3d(dual_3d_);
-        ffcc_join_screens = dual_3d_ ? 1 : 0;  // (closes the gap the game leaves between the two halves: third_party)
+        // (A tall view split between the screens is then drawn whole each frame, whichever screen engine A is on:
+        // one screen shows it, the touch screen, layout.hpp. Another two-screen scene, if any, shows both.)
+        ffcc_join_screens = dual_3d_ ? 1 : 0;
+        if (new_frame) {
+            split_quiet_ = ffcc_join_split != split_seen_ ? 0 : std::min(split_quiet_ + 1, 1000);
+            split_seen_ = ffcc_join_split;
+        }
+        const bool one_view = dual_3d_ && split_quiet_ < 8;
+        const int shown_layer = one_view ? 3 : dual_3d_ ? 2 : frame.wide_layer;
         if (extra > 0 && frame.gl_texture && (moved || dual_3d_)) gl_->hold_wide(frame);
         const auto layer_wide = [&](int layer) { return extra > 0 && (dual_3d_ || layer == frame.wide_layer); };
         const auto layer_held = [&](int layer) { return dual_3d_ && layer != frame.wide_layer; };
@@ -987,7 +1025,7 @@ private:
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window_, &w, &h);
         s_.wide_extra = extra;
-        s_.wide_layer = dual_3d_ ? 2 : frame.wide_layer;
+        s_.wide_layer = shown_layer;
         std::array<st::HudMove, 32> frame_hud{};
         int frame_hud_count = 0;
         {
@@ -1008,7 +1046,7 @@ private:
         if (two_displays) {
             const st::DualViews d = st::compute_views_dual(float(w), float(h), float(second_w), float(second_h),
                                                            st::second::layer(), view.stretch, extra,
-                                                           dual_3d_ ? 2 : frame.wide_layer);
+                                                           shown_layer);
             v = d.views;
             const int sl = d.second_layer;
             gl_->begin(second_w, second_h);
@@ -1020,7 +1058,7 @@ private:
             st::second::end();
         } else {
             const Layout shown = view.layout == Layout::Top && s_.pointer_shown.load() ? Layout::Bottom : view.layout;
-            v = st::compute_views(float(w), float(h), shown, view.stretch, extra, dual_3d_ ? 2 : frame.wide_layer);
+            v = st::compute_views(float(w), float(h), shown, view.stretch, extra, shown_layer);
         }
         gl_->begin(w, h);
         const float ui = std::max(1.0f, SDL_GetWindowDisplayScale(window_));
@@ -1031,6 +1069,10 @@ private:
                               hud_top ? frame_hud_count : 0);
         }
         if (v.bottom_shown) {
+            // (Two-screen 3D: the whole view, engine A's picture of this frame, whichever screen it is on.)
+            // (One view: the touch screen's own picture, kept while engine A is on the top screen. Both pictures hold the
+            // whole view, but each with its screen's 2D: the title's logo on the top one's, "Touch the screen" on the
+            // bottom one's; shown in turn they flickered.)
             gl_->screen(frame, 1, v.bottom, view.smooth, extra > 0, layer_held(1));
             const bool hud_bot = extra > 0 && frame.wide_layer == 1;
             gl_->draw_hd_text(1, v.bottom, layer_wide(1) ? extra : 0, hud_bot ? frame_hud.data() : nullptr,
@@ -1038,7 +1080,7 @@ private:
             if (!v.top_shown && view.subtitles) {
                 gl_->draw_top_subtitles_on_bottom(v.bottom, layer_wide(1) ? extra : 0, ui);
             }
-            draw_pointer(v.bottom, layer_wide(1) ? extra : 0);
+            if (!one_view) draw_pointer(v.bottom, layer_wide(1) ? extra : 0);  // (one view: no touch screen shown)
         }
         // The minimap: the screen not shown, small, where the phone's pad put it (st::pad::map_*), like a game's
         // corner map. The same picture as that screen would show, kept to its own shape inside the rectangle.
@@ -1175,6 +1217,13 @@ private:
 #else
         (void)menu_open;
 #endif
+        if (!window_shot_.empty()) {  // (a script's winshot)
+            std::vector<uint32_t> pixels;
+            int ww = 0, wh = 0;
+            if (!gl_->read_window(pixels, ww, wh) || !st::write_png(window_shot_, pixels.data(), ww, wh))
+                std::fprintf(stderr, "screenshot: cannot write %s\n", window_shot_.c_str());
+            window_shot_.clear();
+        }
         gl_->end();
     }
 
@@ -1305,6 +1354,7 @@ private:
     std::array<double, 5> camera_sent_{};  // (the view of our own last given to the runtime)
     bool smooth_cuts_sent_ = false, smooth_cuts_known_ = false;
     std::array<int, 2> cinema_sent_{0, 0};
+    std::string window_shot_;  // a script's winshot, taken when the frame is next drawn
     bool vsync_on_ = false;
     // Debugging: ST_PACE_TRACE=<file> logs every frame shown in Free mode (emulated frame, when its work began and when
     // the swap returned, its planned moment and the emulated frame's, x, blended, swap-paced; milliseconds), every
@@ -1324,6 +1374,7 @@ private:
     Shared& s_;
     SDL_Window* window_;  // (the window the game thread draws to)
     SDL_AudioStream* audio_;
+    std::vector<int16_t> mixed_;  // the game's sound with the voice acting mixed in (on_audio)
     std::vector<ScriptStep> script_;
     uint64_t exit_after_;
     uint64_t bench_start_ns_ = 0;
@@ -1387,6 +1438,7 @@ private:
     bool last_blow_ = false;         // (the debug log's blow on / off)
     int map_input_quiet_ = 1000;  // frames since the player last moved Link (the minimap's cutscene check)
     int map_touch_frames_ = 0;    // frames the touch screen has been held (the same check)
+    int split_seen_ = 0, split_quiet_ = 1000;  // two-screen 3D: ffcc_join_split last seen, frames since it changed
     int last_wide_layer_ = -1;    // two-screen 3D: the screen engine A was on last frame,
     int dual_run_ = 0;            // frames in a row it changed screens,
     int dual_still_ = 0;          // frames since it last did,
@@ -2045,6 +2097,7 @@ int main(int argc, char** argv) {
     if (std::error_code ec; fs::exists(data_dir / "pad-debug.txt", ec)) st::set_pad_debug(true);  // (testing)
     shared.shot_dir = data_dir / "screenshots";
     shared.state_dir = data_dir / "states";
+    st::voice::init(data_dir / "voice");  // (voice acting: none unless voice/index.txt is there)
     Host host(shared, window, audio, std::move(script), exit_after, unpaced);
     // (a benchmark, --exit-after-frames without a script, may start from the resume state: --continue)
     host.set_resume(continue_arg && script_path.empty(), !testing);
@@ -2264,6 +2317,13 @@ int main(int argc, char** argv) {
         }
         if (shared.foreground_event.exchange(false)) {
             if (audio) SDL_ResumeAudioStreamDevice(audio);
+        }
+#else
+        // Silent while another window is in front (the stream keeps flowing, so the game's pace does not change).
+        if (audio) {
+            static int muted = -1;
+            const int unfocused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) ? 0 : 1;
+            if (unfocused != muted) SDL_SetAudioStreamGain(audio, unfocused ? 0.0f : 1.0f), muted = unfocused;
         }
 #endif
         SDL_Event e;
@@ -2486,8 +2546,11 @@ int main(int argc, char** argv) {
             st::train::ls_held = on && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
         }
         shared.fast_forward = !menu_open && keys[SDL_SCANCODE_GRAVE];
-        // The microphone: M, or the right stick's click, is generated noise (shouting); N plays the bundled blow sample.
-        shared.blow = (!menu_open && keys[SDL_SCANCODE_M]) ||
+        // The microphone: M (the key marked M, wherever the layout puts it: on AZERTY it is QWERTY's ;) or the right
+        // stick's click blows (a breath made for the game's detector, runtime/src/melon_platform.cpp); N plays the
+        // bundled recording.
+        static const SDL_Scancode key_m = SDL_GetScancodeFromKey(SDLK_M, nullptr);
+        shared.blow = (!menu_open && (keys[SDL_SCANCODE_M] || (key_m != SDL_SCANCODE_UNKNOWN && keys[key_m]))) ||
                       (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) || st::pad::blow.load();
         shared.blow_sample = (!menu_open && keys[SDL_SCANCODE_N]) || st::pad::blow_sample.load();
         // The lid: closed while C is held (or the pad's Lid button is on).

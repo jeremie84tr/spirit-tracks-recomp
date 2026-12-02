@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -22,7 +23,17 @@ std::atomic<bool> g_mic_blow{false};
 std::atomic<bool> g_mic_sample{false};
 std::atomic<bool> g_lid_closed{false};
 }
-void set_mic_blow(bool on) { g_mic_blow.store(on, std::memory_order_relaxed); }
+std::atomic<long long> g_mic_reads{0};  // samples the microphone took while blowing (ST_MIC_DEBUG)
+bool mic_debug() {
+    static const bool on = std::getenv("ST_MIC_DEBUG") != nullptr;
+    return on;
+}
+void set_mic_blow(bool on) {
+    if (mic_debug() && on != g_mic_blow.load(std::memory_order_relaxed))
+        log("mic: blow %s%s\n", on ? "on" : "off",
+            on ? "" : (" (" + std::to_string(g_mic_reads.exchange(0)) + " samples heard)").c_str());
+    g_mic_blow.store(on, std::memory_order_relaxed);
+}
 bool mic_blow() { return g_mic_blow.load(std::memory_order_relaxed); }
 void set_mic_sample(bool on) { g_mic_sample.store(on, std::memory_order_relaxed); }
 bool mic_sample_active() { return g_mic_sample.load(std::memory_order_relaxed); }
@@ -207,32 +218,53 @@ int Net_RecvPacket(u8*, void*) { return 0; }
 void Camera_Start(int, void*) {}
 void Camera_Stop(int, void*) {}
 void Camera_CaptureFrame(int, u32*, int, int, bool, void*) {}
-void Mic_Start(void*) {}
-void Mic_Stop(void*) {}
-// The microphone hears loud noise while the frontend holds its "blow" input (ntr::set_mic_blow): enough for games
-// that ask to blow into the mic or shout. Otherwise it hears nothing.
+void Mic_Start(void*) {
+    if (ntr::mic_debug()) ntr::log("mic: the game opens the microphone\n");
+}
+void Mic_Stop(void*) {
+    if (ntr::mic_debug()) ntr::log("mic: the game closes the microphone\n");
+}
+// The microphone. Spirit Tracks takes a sound for a breath (fn_ov000_0206fc64, on the 8-bit samples the ARM7 takes
+// at about 8 kHz) when it is loud, much of it at full scale, and the times between its rising zero crossings fall
+// about evenly into three bands: under 14 samples, 14 to 41, 42 and more. White noise crosses every sample or two
+// (all short: never a breath), the bundled recording only now and then. So the "blow" input (M, the right stick's
+// click, the Spirit Flute's L / R / X) is a full-scale square wave whose periods cycle through one of each band
+// (8, 24 and 60 game samples: still spread over two or three bands at twice or half that rate). The sample input
+// (N) plays the bundled recording. Otherwise silence (not nothing: the microphone would keep its last sample).
 int Mic_ReadInput(s16* data, int maxlength, void*) {
-    if (ntr::mic_sample_active()) {
-        // The supplied sample is 8 kHz; the DS microphone is clocked at roughly 47.6 kHz.
-        // Hold the last source value for the appropriate number of output samples and loop while held.
-        static uint32_t source_pos = 0;
-        static uint32_t rate_phase = 0;
+    if (ntr::mic_blow()) {
+        ntr::g_mic_reads += maxlength;
+        // Half periods in the DS microphone's samples (47.6 kHz: about 5.95 to a game sample at 8 kHz).
+        static constexpr int kHalf[3] = {24, 71, 179};
+        static int which = 0, left = kHalf[0];
+        static bool high = true;
         for (int i = 0; i < maxlength; i++) {
-            data[i] = s16((int(ntr::mic_sample::kSamples[source_pos]) - 128) << 8);
-            rate_phase += 8000;
-            while (rate_phase >= 47619) {
-                rate_phase -= 47619;
-                source_pos++;
-                if (source_pos >= ntr::mic_sample::kSampleCount) source_pos = 0;
+            data[i] = high ? 32767 : -32768;
+            if (--left == 0) {
+                if (!high) which = (which + 1) % 3;  // (a whole period done: the next band)
+                high = !high;
+                left = kHalf[which];
             }
         }
         return maxlength;
     }
-    if (!ntr::mic_blow()) return 0;
-    static u32 seed = 0x12345678u;
+    if (!ntr::mic_sample_active()) {
+        std::memset(data, 0, sizeof(s16) * size_t(maxlength));
+        return maxlength;
+    }
+    ntr::g_mic_reads += maxlength;
+    // The sample is 8 kHz; the DS microphone is clocked at roughly 47.6 kHz: each source value is held for the
+    // appropriate number of output samples, looping while held.
+    static uint32_t source_pos = 0;
+    static uint32_t rate_phase = 0;
     for (int i = 0; i < maxlength; i++) {
-        seed = seed * 1664525u + 1013904223u;
-        data[i] = s16((int(seed >> 16) - 32768) * 3 / 4);  // white noise, about +/-24000
+        data[i] = s16((int(ntr::mic_sample::kSamples[source_pos]) - 128) << 8);
+        rate_phase += 8000;
+        while (rate_phase >= 47619) {
+            rate_phase -= 47619;
+            source_pos++;
+            if (source_pos >= ntr::mic_sample::kSampleCount) source_pos = 0;
+        }
     }
     return maxlength;
 }
