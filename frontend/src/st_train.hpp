@@ -12,6 +12,12 @@
 // (st_train_update: the cord's pull, which the game hands each frame to 0x020E79F4, made "pulled down" while the button
 // is held; the switch flipped as a slide of its handle does), the view in the camera's touch handler (st_train_look:
 // the view's yaw and pitch turned as a touch on the picture would turn them, the stick standing for the touch).
+//
+// The cannon (once the train has it): the game asks each frame whether a car carries a weapon (0x020E7E34) and only
+// then looks for a tap on the picture (0x020E01C0, st_train_cannon). There the hook picks what the cannon can hit -
+// the actors and map objects the game's own aim (0x020E0224) takes, in its range - nearest the middle of the picture,
+// shows it to the frontend (target_*: a sight drawn on it), and RT fires at it through the game's own fire (0x020E6F78,
+// the cannonball made by the cars), as a tap on it would; with nothing to aim at, RT fires as a tap on the middle.
 #pragma once
 
 #include <atomic>
@@ -30,5 +36,16 @@ inline std::atomic<int> view_x{0}, view_y{0};
 // a fork (rail_switch; the game's "Slide the handle left or right"). L / R are the overdrive's boost (st_pad.cpp), so
 // the stick it is.
 inline std::atomic<int> steer_x{0};
+// The cannon (st_train_cannon): the frame (st::pad_frame) it could last fire, RT held (main thread), a shot asked for
+// (RT pressed: frontend -> the hook), and its target as last picked: on the touch screen, DS pixels (x can be out of
+// 0..255 in widescreen, by the wide pixels each side).
+inline std::atomic<uint64_t> cannon_frame{0};
+inline std::atomic<bool> fire_held{false};
+inline std::atomic<bool> fire{false};
+inline std::atomic<bool> target_on{false};
+inline std::atomic<int> target_x{0}, target_y{0};
+// The cannon's part set (the train's look, which its sight follows): 0 lord (the Spirit Train), 1 wood, 2 iron, 3 bone,
+// 4 euro, 5 fest, 6 cute, 7 gold (the game's own names, Train/cann/<name>); -1 not known.
+inline std::atomic<int> cannon_kind{-1};
 
 }  // namespace st::train
