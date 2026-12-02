@@ -398,11 +398,14 @@ ntr::VideoSettings video_for(const Settings& s) {
 //   <frame> press A+Up [frames]   <frame> touch x,y [frames]   <frame> blow [frames] (blowsample: the sample)   <frame> shot file.png
 //   <frame> savestate N   <frame> loadstate N   <frame> quit
 //   <frame> view yaw pitch x y dolly   (testing the camera: a view of our own, Runtime::set_view_offset; all 0: off)
+//   <frame> ramdump file.bin           (the 4 MB main RAM, reverse engineering: diff two)
+//   <frame> steer X [frames]           (the gamepad's left stick across, -1000..1000: the train's rail switch)
 struct ScriptStep {
     uint64_t frame = 0, frames = 4;
     uint32_t buttons = 0;
     int tx = -1, ty = -1;
     std::string shot;
+    std::string ram_dump;  // ramdump PATH
     std::string window_shot;  // winshot PATH: the window as shown (layout, bars), not the DS screens
     bool quit = false;
     bool blow = false;  // the microphone hears blowing
@@ -410,6 +413,9 @@ struct ScriptStep {
     bool view = false;  // view yaw pitch x y dolly
     std::array<double, 5> camera{};
     int save_slot = 0, load_slot = 0;  // savestate N / loadstate N
+    int steer = 0;  // steer X
+    bool look = false;  // look X Y [frames]: the right stick (-1000..1000), for the train's view
+    int look_x = 0, look_y = 0;
 };
 
 uint32_t button_bit(std::string name) {
@@ -450,8 +456,21 @@ bool load_script(const fs::path& p, std::vector<ScriptStep>& out, std::string& e
             s.view = true;
             for (double& v : s.camera)
                 if (!(ss >> v)) return error = p.string() + ":" + std::to_string(n) + ": view needs yaw pitch x y dolly", false;
+        } else if (cmd == "steer") {
+            if (!(ss >> s.steer))
+                return error = p.string() + ":" + std::to_string(n) + ": steer needs -1000..1000", false;
+            uint64_t frames;
+            if (ss >> frames) s.frames = frames;
+        } else if (cmd == "look") {
+            s.look = true;
+            if (!(ss >> s.look_x >> s.look_y))
+                return error = p.string() + ":" + std::to_string(n) + ": look needs X Y (-1000..1000)", false;
+            uint64_t frames;
+            if (ss >> frames) s.frames = frames;
         } else if (cmd == "shot") {
             std::getline(ss >> std::ws, s.shot);
+        } else if (cmd == "ramdump") {
+            std::getline(ss >> std::ws, s.ram_dump);
         } else if (cmd == "winshot") {
             std::getline(ss >> std::ws, s.window_shot);
         } else if (cmd == "press" || cmd == "touch") {
@@ -628,6 +647,8 @@ public:
         int tx = s_.touch_x.load(), ty = s_.touch_y.load();
         bool blow = live && s_.blow.load();
         bool blow_sample = live && s_.blow_sample.load();
+        int steer = live ? st::train::steer_x.load() : 0;  // (the left stick across: the train's rail switch)
+        int look_x = live ? st::train::look_x.load() : 0, look_y = live ? st::train::look_y.load() : 0;
         // (a script's steps first, as in Phantom Hourglass: its buttons drive Button actions as a player's would)
         bool quit = false;
         for (const ScriptStep& st : script_) {
@@ -635,6 +656,13 @@ public:
                 if (st.quit) quit = true;
                 if (!st.shot.empty()) shot(st.shot);
                 if (!st.window_shot.empty()) window_shot_ = st.window_shot;
+                if (!st.ram_dump.empty())
+                    if (FILE* out = std::fopen(st.ram_dump.c_str(), "wb")) {
+                        std::vector<uint32_t> ram(0x100000);
+                        for (uint32_t k = 0; k < ram.size(); k++) ram[k] = rt_->peek32(0x02000000u + k * 4);
+                        std::fwrite(ram.data(), 4, ram.size(), out);
+                        std::fclose(out);
+                    }
                 if (st.save_slot) s_.state_save = st.save_slot;
                 if (st.load_slot) s_.state_load = st.load_slot;
                 if (st.view) {
@@ -648,6 +676,8 @@ public:
                 if (st.tx >= 0) touching = true, tx = st.tx, ty = st.ty;
                 if (st.blow) blow = true;
                 if (st.blow_sample) blow_sample = true;
+                if (st.steer) steer = st.steer;
+                if (st.look) look_x = st.look_x, look_y = st.look_y;
             }
         }
         // Button actions (st_actions.hpp): the game's own code reads the player's buttons where it reads the stylus
@@ -664,16 +694,17 @@ public:
         // (Auto: only while a controller is connected - with none, the on-screen buttons and touch alone, as in Touch;
         // the pointer, hidden, would otherwise still take the on-screen A and D-pad)
         const bool pointer_on = mode == 1 || (mode == 0 && s_.pad_connected.load());
-        // The train (st_train.hpp), with the Train controls setting on "Gamepad": the face buttons are ours there - B / Y
-        // the gear lever a notch up / down, A the whistle (train_touch) - and Button actions' pointer stays away; on
-        // "Pointer", the pointer as on the game's other screens. (Read from the player's buttons, before Layout takes
-        // the face buttons from the game; a scripted run's too.)
+        // The train (st_train.hpp), with the Train controls setting on "Gamepad": the face buttons are ours there - B /
+        // Y the gear lever a notch up / down, A the whistle (held: st_train_update) - and Button actions' pointer
+        // stays away; on "Pointer", the pointer as on the game's other screens. (Read from the player's buttons, before
+        // Layout takes the face buttons from the game; a scripted run's too.)
         const bool train_pad = s_.train_pad.load() && st::train::active.load();
         st::train::gamepad = s_.train_pad.load();
         if (train_pad) {
             if (const int step = ((pressed & ntr::KeyB) ? 1 : 0) - ((pressed & ntr::KeyY) ? 1 : 0)) st::train::gear += step;
-            if (pressed & ntr::KeyA) st::train::whistle = true;
         }
+        // (A held: the whistle blows as long, st_hooks.cpp)
+        st::train::whistle = train_pad && (held & ntr::KeyA);
         const bool pointing = pad_play && pointer_on && !train_pad && (!link_free || item);
         if (item && !pointer_.shown())
             if (int lx = 0, ly = 0; st::link_on_screen(lx, ly)) pointer_.place(float(lx), float(ly));
@@ -738,7 +769,7 @@ public:
         if (continue_ && f == 2) continue_ = false, start_load(kResumeSlot);
         if (const int slot = s_.state_save.exchange(0)) start_save(slot);
         if (const int slot = s_.state_load.exchange(0)) start_load(slot);
-        train_touch(live, touching, tx, ty);
+        train_sticks(steer, look_x, look_y, touching);
         {
             std::array<double, 5> c;
             {
@@ -816,6 +847,13 @@ public:
     }
 
     void on_audio(const int16_t* samples, size_t frames) override {
+        // Debugging: ST_AUDIO_DUMP=file.raw writes the game's sound as it comes (16-bit stereo, the output's rate),
+        // from the start of the run, so that a scripted test can check a sound by its frame.
+        static FILE* dump = [] {
+            const char* p = std::getenv("ST_AUDIO_DUMP");
+            return p ? std::fopen(p, "wb") : nullptr;
+        }();
+        if (dump) std::fwrite(samples, sizeof(int16_t) * 2, frames, dump), std::fflush(dump);
         if (!audio_ || unpaced_ || st::pad::unpaced.load() || s_.fast_forward.load()) return st::voice::skip(frames);
         // Keep at most ~100 ms queued: if the output falls behind (a hitch), drop rather than lag.
         if (SDL_GetAudioStreamQueued(audio_) > 48000 * 4 / 10) return st::voice::skip(frames);
@@ -1384,36 +1422,22 @@ private:
     bool have_last_ = false;
     int save_slot_ = 0, load_slot_ = 0;  // a save or load under way
     std::vector<uint8_t> load_hd_text_;
-    int whistle_frame_ = -1;  // the whistle cord being pulled (train_touch): its frame, or -1
-    bool train_ls_ = false;   // the left stick's click, last frame
+    bool steer_armed_ = true;  // the left stick was back near the middle since the last rail switch (train_sticks)
     uint64_t drawn_frame_ = 0;  // the emulated frame draw() last showed
 
-    // The train's gamepad controls (st_train.hpp) that are touches: A or the left stick's click pulls the whistle cord
-    // (the top right of the touch screen, pulled down over half a second), and the right stick touches the picture
-    // where it points (Link and the view turn that way, and back when it is let go). A finger on the screen comes first.
-    void train_touch(bool live, bool& touching, int& tx, int& ty) {
-        const bool ls = live && st::train::ls_held.load();  // (a scripted run: A only, from the script)
-        const bool pull = st::train::whistle.exchange(false) || (ls && !train_ls_);
-        train_ls_ = ls;
-        if (touching || !st::train::active.load() || !st::train::gamepad.load()) {
-            whistle_frame_ = -1;
-            return;
-        }
-        if (pull && whistle_frame_ < 0) whistle_frame_ = 0;
-        if (whistle_frame_ >= 0) {
-            const int k = whistle_frame_++;
-            if (k >= 27) whistle_frame_ = -1;
-            if (k < 2 || k >= 25) return;  // (released first and after: a new touch, on the cord)
-            touching = true, tx = 238;
-            ty = k < 5 ? 15 : k < 7 ? 25 : k < 9 ? 35 : k < 11 ? 45 : 55;
-            return;
-        }
-        if (!live) return;
-        const float x = float(st::train::look_x.load()) / 1000.0f, y = float(st::train::look_y.load()) / 1000.0f;
-        if (std::hypot(x, y) < 0.25f) return;
-        touching = true;
-        tx = 110 + int(std::lround(x * 100.0f));  // (left of the lever and the cord, below the timer, above the bar)
-        ty = 100 + int(std::lround(y * 65.0f));
+    // The train's gamepad controls (st_train.hpp): the left stick across asks for the rail switch that way, and the
+    // right stick turns the view (both done in the game's own code: st_hooks.cpp, st_train_update and st_train_look).
+    // A finger comes first.
+    void train_sticks(int steer, int look_x, int look_y, bool touching) {
+        // (the left stick pushed across past 0.6 asks once; back under 0.3 before the next)
+        if (std::abs(steer) < 300) steer_armed_ = true;
+        const bool slide = steer_armed_ && std::abs(steer) > 600;
+        if (slide) steer_armed_ = false;
+        const bool on = !touching && st::train::active.load() && st::train::gamepad.load();
+        if (on && slide) st::train::rail_switch = steer > 0 ? 1 : -1;
+        const bool look = on && std::hypot(double(look_x), double(look_y)) >= 250.0;  // (a dead zone of 0.25)
+        st::train::view_x = look ? look_x : 0;
+        st::train::view_y = look ? look_y : 0;
     }  // the HD text saved beside the state being loaded (st_text.hpp)
     bool continue_ = false, resume_ = false;  // (set_resume)
     bool resume_cleared_ = false;  // the resume state was deleted as older than a cartridge save
@@ -2536,14 +2560,15 @@ int main(int argc, char** argv) {
         }
         if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)))
             if (mode->refresh_rate > 1.0f) shared.display_hz = int(std::lround(mode->refresh_rate));
-        // The train's controls (st_train.hpp): the right stick and the left stick's click.
+        // The train's controls (st_train.hpp): the right stick and the left stick across.
         {
             const bool on = pad && !menu_open;
             const float rx = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f : 0.0f;
             const float ry = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f : 0.0f;
             st::train::look_x = int(std::clamp(rx, -1.0f, 1.0f) * 1000.0f);
             st::train::look_y = int(std::clamp(ry, -1.0f, 1.0f) * 1000.0f);
-            st::train::ls_held = on && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
+            const float lx = on ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) / 32767.0f : 0.0f;
+            st::train::steer_x = int(std::clamp(lx, -1.0f, 1.0f) * 1000.0f);
         }
         shared.fast_forward = !menu_open && keys[SDL_SCANCODE_GRAVE];
         // The microphone: M (the key marked M, wherever the layout puts it: on AZERTY it is QWERTY's ;) or the right

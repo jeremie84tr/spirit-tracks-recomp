@@ -85,31 +85,75 @@ std::string name_of(NtrCpu* c, int i) {
     return s;
 }
 
-// Asks the scene manager for cutscene i (as 0x02070BD0 does); false if it is busy.
-bool request(NtrCpu* c, int i) {
+// Asks the scene manager for a change of scene to (scene, room, entrance), with cutscene `cut` there (-1: none);
+// false if it is busy.
+bool go(NtrCpu* c, int scene, int room, int entrance, int cut) {
     const uint32_t mgr = ntr_rd32(c, kEurMgr);
     if (mgr - 0x02000000u >= 0x400000u) return false;
     const uint32_t scenes = ntr_rd32(c, mgr + 0x58);
     if (scenes - 0x02000000u >= 0x400000u) return false;
-    const uint32_t e = kEurTable + uint32_t(i) * kEntrySize;
     uint32_t saved[16];
     std::memcpy(saved, c->r, sizeof saved);
     c->r[13] = (saved[13] - 64) & ~7u;
     const uint32_t d = c->r[13];
     for (int k = 0; k < 20; k += 4) ntr_wr32(c, d + k, 0);
-    ntr_wr32(c, d + 0x00, ntr_rd8(c, e + 4));    // scene
-    ntr_wr8(c, d + 0x0A, ntr_rd8(c, e + 5));     // room
-    ntr_wr8(c, d + 0x0B, ntr_rd8(c, e + 6));     // entrance
-    ntr_wr8(c, d + 0x0C, 1);
-    ntr_wr8(c, d + 0x0E, ntr_rd8(c, e + 7));     // the cutscene
+    ntr_wr32(c, d + 0x00, uint32_t(scene));
+    ntr_wr8(c, d + 0x0A, uint8_t(room));
+    ntr_wr8(c, d + 0x0B, uint8_t(entrance));
+    if (cut >= 0) ntr_wr8(c, d + 0x0C, 1), ntr_wr8(c, d + 0x0E, uint8_t(cut));
     c->r[0] = scenes, c->r[1] = d, c->r[2] = 7;  // (fade 7, as 0x02070BD0 with r2 = 0)
     ntr_call(c, kEurRequest);
     const uint32_t ok = c->r[0];
     std::memcpy(c->r, saved, sizeof saved);
+    return ok != 0;
+}
+
+// Asks the scene manager for cutscene i (as 0x02070BD0 does); false if it is busy.
+bool request(NtrCpu* c, int i) {
+    const uint32_t e = kEurTable + uint32_t(i) * kEntrySize;
+    const bool ok = go(c, ntr_rd8(c, e + 4), ntr_rd8(c, e + 5), ntr_rd8(c, e + 6), ntr_rd8(c, e + 7));
     if (ok)
         std::fprintf(stderr, "[cutscene] %d %s: scene 0x%02X room %u requested\n", i, name_of(c, i).c_str(),
                      ntr_rd8(c, e + 4), ntr_rd8(c, e + 5));
-    return ok != 0;
+    return ok;
+}
+
+// Debugging: ST_WARP=scene,room,entrance (numbers, 0x.. too) goes there at the first field update, as a door would;
+// ST_WARP=list logs the courses (the scene numbers) and which of them are the train's (type 30, as st_hooks.cpp's
+// on_train). Europe rev 0.
+int g_warp = -2;  // -2: not read yet; -1: done or none
+void warp_field(NtrCpu* c) {
+    if (g_warp == -1) return;
+    const char* v = std::getenv("ST_WARP");
+    if (!v || !*v) return void(g_warp = -1);
+    if (std::strcmp(v, "list") == 0) {
+        const uint32_t courses = ntr_rd32(c, 0x027E09A0), table = ntr_rd32(c, courses);
+        const uint32_t now = ntr_rd32(c, ntr_rd32(c, kEurMgr));
+        std::fprintf(stderr, "[warp] now in course %u\n", now);
+        for (uint32_t i = 0; i < 0x100; i++) {
+            const uint32_t entry = ntr_rd32(c, table + i * 4);
+            if (entry - 0x02000000u >= 0x400000u) break;
+            const uint32_t type = ntr_rd32(c, entry + 0x10);
+            char name[9] = {};
+            const uint32_t np = ntr_rd32(c, entry);
+            if (np - 0x02000000u < 0x400000u)
+                for (int k = 0; k < 8; k++) name[k] = char(ntr_rd8(c, np + uint32_t(k)));
+            std::fprintf(stderr, "[warp] course %u type %u%s %s\n", i, type,
+                         type < 0x100 && ntr_rd32(c, 0x020B21C4 + type * 4) == 0x1E ? " TRAIN" : "", name);
+        }
+        for (int i = 0; i < kCount; i++) {
+            const uint32_t e = kEurTable + uint32_t(i) * kEntrySize;
+            std::fprintf(stderr, "[warp] cutscene %d %s:", i, name_of(c, i).c_str());
+            for (uint32_t k = 4; k < kEntrySize; k++) std::fprintf(stderr, " %02X", ntr_rd8(c, e + k));
+            std::fprintf(stderr, "\n");
+        }
+        return void(g_warp = -1);
+    }
+    int s = 0, r = 0, e = 0;
+    if (std::sscanf(v, "%i,%i,%i", &s, &r, &e) < 1) return void(g_warp = -1);
+    if (!go(c, s, r, e, -1)) return;  // (busy: again at the next field update)
+    std::fprintf(stderr, "[warp] scene %d room %d entrance %d requested\n", s, r, e);
+    g_warp = -1;
 }
 
 }  // namespace
@@ -122,6 +166,7 @@ bool cutscene_autoskip() {
 }
 
 void cutscene_field(NtrCpu* c, bool link_free) {
+    if (addresses().camera_planes == 0x020764C0 && link_free) warp_field(c);
     if (g_pending == -1) return;
     if (addresses().camera_planes != 0x020764C0) {  // (Europe rev 0's: the table is not known for the others)
         if (g_pending == -2 && std::getenv("ST_CUTSCENE")) std::fprintf(stderr, "[cutscene] Europe rev 0 only\n");
