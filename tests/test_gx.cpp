@@ -242,6 +242,47 @@ void test_placement_in_a_split_chunk() {
     CHECK(to_a[placement] < a.size() && a[to_a[placement]].op == 0x1C && a[to_a[placement]].param == 0x1000);
 }
 
+void test_row_of_statues() {
+    // A row of statues as the game draws them: the first loads the camera, each other one pops it (11 entries fewer),
+    // then a translate and a turn. As Link walks, the first statue goes off screen: the next one becomes the first and
+    // takes its size, so it cannot be found by place (another size), and by order it paired with the statue gone, at
+    // another place and turned another way: it turned for a frame. It stands still and is drawn as it is.
+    const uint32_t turned[9] = {0, 0, 0x1000, 0, 0x1000, 0, 0xFFFFF000, 0, 0};  // a quarter turn about y
+    const uint32_t straight[9] = {0x1000, 0, 0, 0, 0x1000, 0, 0, 0, 0x1000};
+    struct Statue {
+        int32_t x;
+        const uint32_t* turn;
+    };
+    const auto row = [](const std::vector<Statue>& statues) {
+        std::vector<Entry> s;
+        const auto add = [&](uint8_t op, uint32_t p) { s.push_back({op, p}); };
+        const uint32_t camera[12] = {0x1000, 0, 0, 0, 0x1000, 0, 0, 0, 0x1000, 0, 0, 0xFFFF8000};
+        add(0x10, 2);
+        for (uint32_t p : camera) add(0x17, p);
+        add(0x29, 9), add(0x40, 0), add(0x23, 0x00200020), add(0x23, 0x20), add(0x41, 0);  // the floor
+        for (size_t k = 0; k < statues.size(); k++) {
+            if (k == 0)
+                for (uint32_t p : camera) add(0x17, p);
+            else
+                add(0x12, 1);
+            add(0x11, 0);
+            add(0x1C, uint32_t(statues[k].x)), add(0x1C, 0), add(0x1C, 0);
+            for (int p = 0; p < 9; p++) add(0x1A, statues[k].turn[p]);
+            add(0x29, 1), add(0x40, 0), add(0x23, 0x00100010), add(0x23, 0x10), add(0x41, 0);
+        }
+        add(0x12, 1);
+        add(0x50, 0);
+        return s;
+    };
+    const auto a = row({{-0x8000, turned}, {-0x1000, straight}, {0x6000, straight}});
+    const auto b = row({{-0x1000, straight}, {0x6000, straight}});
+    auto out = b;
+    ntr::gx::blend(a, b, out, 1, 2);
+    for (int p = 0; p < 9; p++) CHECK(param(out, 0x1A, 0, p) == straight[p]);
+    CHECK(param(out, 0x1C, 0) == uint32_t(-0x1000));
+    CHECK(param(out, 0x1C, 1) == 0x6000);
+}
+
 void test_chunk_alignment_sprites() {
     // Sprites as the game draws them: each wrapped in matrix mode switches, so nothing but a mode switch separates one
     // from the next. A sprite appears before the second one, whose polygon ID and alpha change as it fades: the
@@ -695,6 +736,7 @@ int main() {
     test_chunk_alignment_sprites();
     test_texture_change_still_blends();
     test_placement_in_a_split_chunk();
+    test_row_of_statues();
     test_rotation_slerp();
     test_rotation_with_scale();
     test_rotation_snap();

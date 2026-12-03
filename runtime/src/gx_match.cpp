@@ -1328,19 +1328,26 @@ std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, 
     }
     struct Id {
         uint64_t model = 0;
+        uint64_t look = 0;  // all it draws (vertices, polygon attributes, textures), without its matrices
         bool placed = false;
         std::array<double, 3> at{};
     };
     const auto ids = [](const std::vector<Entry>& e, const std::vector<Chunk>& c) {
         std::vector<Id> out(c.size());
         for (size_t k = 0; k < c.size(); k++) {
-            uint64_t h = 1469598103934665603ull;
-            for (size_t i = c[k].first; i < c[k].first + c[k].entries && i < e.size(); i++)
-                if (is_vertex_op(e[i].op)) {
-                    h ^= e[i].op, h *= 1099511628211ull;
+            uint64_t h = 1469598103934665603ull, l = h;
+            for (size_t i = c[k].first; i < c[k].first + c[k].entries && i < e.size(); i++) {
+                const uint8_t op = e[i].op;
+                if (is_vertex_op(op)) {
+                    h ^= op, h *= 1099511628211ull;
                     h ^= e[i].param, h *= 1099511628211ull;
                 }
-            out[k].model = h;
+                if (op >= 0x20 && op != 0x50) {
+                    l ^= op, l *= 1099511628211ull;
+                    l ^= op == 0x29 ? e[i].param & 0xFFFF : e[i].param, l *= 1099511628211ull;
+                }
+            }
+            out[k].model = h, out[k].look = l;
         }
         const size_t cam = camera_load(e);
         Affine cm, ci;
@@ -1395,8 +1402,36 @@ std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, 
         *placed = 0;
         for (const Id& id : ib) *placed += id.placed;
     }
+    // Pairing by order, unless the two chunks are known to be different objects: drawn the same (`look`: the matrices
+    // aside), standing apart, and one of them stands where another chunk drawn the same stood (or stands) in the other
+    // scene. A row of statues: only the
+    // first of the row loads the camera (11 entries more than the others, which pop it), so when the first goes off
+    // screen the next one takes its size and could not be found by place; by order it paired with the one gone, at
+    // another place and turned another way, and turned between the two for a frame.
+    std::unordered_multimap<uint64_t, size_t> a_by_look, b_by_look;
+    for (size_t i = 0; i < ca.size(); i++)
+        if (ia[i].placed) a_by_look.insert({ia[i].look, i});
+    for (size_t j = 0; j < cb.size(); j++)
+        if (ib[j].placed) b_by_look.insert({ib[j].look, j});
+    const auto apart = [](const Id& x, const Id& y) {
+        double d = 0;
+        for (int k = 0; k < 3; k++) d = std::max(d, std::abs(x.at[size_t(k)] - y.at[size_t(k)]));
+        return d >= kSame;
+    };
+    const auto other_there = [&](const std::unordered_multimap<uint64_t, size_t>& by, const std::vector<Id>& ids,
+                                 const Id& here, size_t not_this) {
+        const auto [lo, hi] = by.equal_range(here.look);
+        for (auto it = lo; it != hi; ++it)
+            if (it->second != not_this && !apart(ids[it->second], here)) return true;
+        return false;
+    };
+    const auto different = [&](size_t i, size_t j) {
+        if (!ia[i].placed || !ib[j].placed || ia[i].look != ib[j].look || !apart(ia[i], ib[j])) return false;
+        return other_there(a_by_look, ia, ib[j], i) || other_there(b_by_look, ib, ia[i], j);
+    };
     for (const auto& [i, j] : order)
-        if (pair_of[j] == SIZE_MAX && !used[i] && ca[i].entries == cb[j].entries) pair_of[j] = i, used[i] = true;
+        if (pair_of[j] == SIZE_MAX && !used[i] && ca[i].entries == cb[j].entries && !different(i, j))
+            pair_of[j] = i, used[i] = true;
     std::vector<std::pair<size_t, size_t>> out;
     for (size_t j = 0; j < cb.size(); j++)
         if (pair_of[j] != SIZE_MAX) out.push_back({pair_of[j], j});
