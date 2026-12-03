@@ -957,6 +957,7 @@ struct Draw {
     std::vector<size_t> chain;     // the matrix commands that made the position matrix, in order
     std::array<double, 3> view{};  // the vertex in view space (position matrix only)
     Mat4 pos{};                    // the position matrix
+    bool ortho = false;            // drawn with an orthographic projection (a title logo, a menu's quill: not the scene)
 };
 
 // Runs a stream's matrix stacks (projection and position; the vector and texture matrices do not move vertices).
@@ -1072,6 +1073,7 @@ std::vector<Draw> draws(const std::vector<Entry>& e) {
             d.index = begin, d.tex = tex, d.attr = attr, d.chain = chain, d.w = c[3];
             d.view = {vw[0], vw[1], vw[2]};
             d.pos = pos;
+            d.ortho = std::abs(proj[2][3]) < 1e-6;  // (w does not grow with the distance)
             if (std::abs(c[3]) > 1e-9) d.x = (c[0] / c[3] + 1) * 128, d.y = (1 - c[1] / c[3]) * 96;
             out.push_back(d);
         }
@@ -1487,7 +1489,7 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
         // (Not solid: a translucent polygon, a shadow, or a texture with translucent texels, A3I5 or A5I3: smoke,
         // steam, sparkles, often drawn at full alpha with such a texture. Not what the focus follows.)
         const uint32_t format = (d.tex >> 26) & 7;
-        if (((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3 || format == 1 || format == 6) s.solid = false;
+        if (d.ortho || ((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3 || format == 1 || format == 6) s.solid = false;
         if (d.w <= 0) continue;
         s.u += d.x / 256.0, s.v += d.y / 192.0, s.depth += -d.view[2], ++n[k];
     }
@@ -1500,7 +1502,8 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
 
 bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
                   double& v, std::string* why, std::vector<FocusSpot>* spots_out, double mid_u, double mid_v,
-                  double* score_out) {
+                  double* score_out, FocusPick* still) {
+    if (still) *still = {};
     if (spots_out) spots_out->clear();
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
     const std::vector<Spot> sa = spots(a, ca), sb = spots(b, cb);
@@ -1540,6 +1543,14 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
             spots_out->push_back({float(y.u), float(y.v), 0});
         if (!x.placed || !y.placed || !y.seen || !y.solid || y.depth < 1) continue;
         if (y.u < 0.05 || y.u > 0.95 || y.v < 0.08 || y.v > 0.92) continue;
+        // (The same edges on the picture shown: a screen's half of a joined view is half of it, mid_v 0 or 1.)
+        const double shown_v = mid_v == 0.5 ? y.v : 0.5 - mid_v / 2 + y.v / 2;
+        if (shown_v < 0.08 || shown_v > 0.88) continue;
+        if (still) {
+            double sc = std::hypot((y.u - mid_u) * 1.5, y.v - mid_v);
+            if (std::hypot((y.u - held_u) * 1.5, y.v - held_v) < 0.08) sc -= 0.1;
+            if (!still->on || sc < still->score) *still = {true, y.u, y.v, sc};
+        }
         double moved = 0;
         for (size_t k = 0; k < 3; k++) moved = std::max(moved, std::abs(y.at[k] - x.at[k] - common[k]));
         // Followed: the scenery slid by more than 1% of the picture, this one by under a fifth of that, and kept its

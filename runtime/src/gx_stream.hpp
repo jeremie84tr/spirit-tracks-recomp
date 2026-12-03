@@ -198,6 +198,7 @@ private:
         bool on = false;
         double u = 0, v = 0, score = 0;
     } focus_pick_[2];
+    FocusPick focus_still_[2];  // (each screen's still object, the same way)
     int focus_split_seen_ = 0;
     bool focus_log_ = false;
     double between_x_ = 0;  // (render_between: x of the frame being drawn)
