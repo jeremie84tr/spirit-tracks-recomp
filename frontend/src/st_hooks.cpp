@@ -373,8 +373,9 @@ bool cannon_debug() {
 // by its aim (0x020E0224: the actors with + 0x58 bit 0, + 0x4A and a hit sphere at + 0x34, and the map objects with
 // + 0x1C bits 0 and 9 and a collision at + 0x10, within its range of the camera, under the touch; the nearest) and its
 // fire (0x020E6F78). Here (Train controls "Gamepad") the same things, in range and on the picture, are looked at
-// through the game's world-to-screen, and the one nearest the middle of the picture is the target, shown by the
-// frontend; RT fires at its middle, as the aim would have it. With none, RT fires as a tap on the middle does.
+// through the game's world-to-screen, and the one nearest the middle of the picture, within the aim's zone
+// (st::train::kAimRadius), is the target, shown by the frontend; RT fires at its middle, as the aim would have it. With
+// none, RT fires as a tap on the middle does.
 extern "C" void st_train_cannon(NtrCpu* c) {
     if (A != &kEur || !st::train::gamepad.load()) {
         st::train::target_on = false;
@@ -437,7 +438,7 @@ extern "C" void st_train_cannon(NtrCpu* c) {
                          shown ? "" : " (off the picture)");
         if (!shown) return;
         const double score = double(x - 128) * (x - 128) + double(y - 96) * (y - 96);
-        if (score >= best.score) return;
+        if (score > double(st::train::kAimRadius) * st::train::kAimRadius || score >= best.score) return;
         best.handle = handle, best.x = x, best.y = y, best.score = score;
         std::memcpy(best.p, p, sizeof best.p);
     };

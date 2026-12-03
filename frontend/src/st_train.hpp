@@ -15,9 +15,11 @@
 //
 // The cannon (once the train has it): the game asks each frame whether a car carries a weapon (0x020E7E34) and only
 // then looks for a tap on the picture (0x020E01C0, st_train_cannon). There the hook picks what the cannon can hit -
-// the actors and map objects the game's own aim (0x020E0224) takes, in its range - nearest the middle of the picture,
-// shows it to the frontend (target_*: a sight drawn on it), and RT fires at it through the game's own fire (0x020E6F78,
-// the cannonball made by the cars), as a tap on it would; with nothing to aim at, RT fires as a tap on the middle.
+// the actors and map objects the game's own aim (0x020E0224) takes, in its range and within kAimRadius of the middle of
+// the picture (the aim's zone, always drawn by the frontend: the player still aims, by turning the view) - nearest the
+// middle, shows it to the frontend (target_*: a sight drawn on it), and RT fires at it through the game's own fire
+// (0x020E6F78, the cannonball made by the cars), as a tap on it would; with nothing in the zone, RT fires as a tap on
+// the middle.
 #pragma once
 
 #include <atomic>
@@ -48,6 +50,8 @@ inline std::atomic<bool> fire_held{false};
 inline std::atomic<bool> fire{false};
 inline std::atomic<bool> target_on{false};
 inline std::atomic<int> target_x{0}, target_y{0};
+// The aim's zone: a target is taken only this far from the middle of the picture (128, 96), DS pixels.
+inline constexpr int kAimRadius = 40;
 // The cannon's part set (the train's look, which its sight follows): 0 lord (the Spirit Train), 1 wood, 2 iron, 3 bone,
 // 4 euro, 5 fest, 6 cute, 7 gold (the game's own names, Train/cann/<name>); -1 not known.
 inline std::atomic<int> cannon_kind{-1};

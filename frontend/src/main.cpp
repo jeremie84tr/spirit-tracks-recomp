@@ -967,11 +967,35 @@ private:
     //   iron (steel)             gunmetal corners, rivets, red   bone  ivory cross hairs, a red dot
     //   euro                     cream diamond on maroon, gold   fest  green corners, red tips, a yellow dot
     //   cute (sweets)            a pink ring, a caramel dot      gold  bright gold corners doubled
+    // The aim's zone (st::train::kAimRadius around the middle of the picture), always shown while the cannon can fire:
+    // a dashed circle in the sight's colour, faint, brighter with a target in it.
     void draw_sight(const st::Rect& bottom, int extra) {
-        if (!s_.train_pad.load() || !cannon_ready() || !st::train::target_on.load()) return;
+        if (!s_.train_pad.load() || !cannon_ready()) return;
+        const float sx = bottom.w / (256.0f + 2.0f * float(extra)), sy = bottom.h / 192.0f;
+        const bool locked = st::train::target_on.load();
+        {
+            static constexpr uint32_t kAccent[8] = {0xFFC83C, 0x9A6434, 0x9AA2AA, 0xF0EAD6,
+                                                    0xF4EAD0, 0x20B030, 0xFF8CC8, 0xFFE04A};
+            const int kind = st::train::cannon_kind.load();
+            const uint32_t rgb = kAccent[kind >= 0 && kind < 8 ? kind : 0];
+            const float mx = bottom.x + (128.0f + float(extra)) * sx, my = bottom.y + 96.0f * sy;
+            // (in DS pixels as the hook takes them: round on the screen unless the picture is stretched)
+            const float rx = float(st::train::kAimRadius) * sx, ry = float(st::train::kAimRadius) * sy;
+            const float u = std::max(1.0f, sy);
+            const uint32_t edge = (locked ? 0x90u : 0x60u) << 24, line = ((locked ? 0xF0u : 0x90u) << 24) | rgb;
+            constexpr int kDashes = 24;
+            const int steps = std::max(48, int(2.0f * 3.14159265f * std::max(rx, ry) / u));
+            for (const bool top : {false, true})  // (the dark edge first, the line over it)
+                for (int k = 0; k < steps; k++) {
+                    if ((k * kDashes * 2 / steps) % 2) continue;  // (the gaps between the dashes)
+                    const float a = 2.0f * 3.14159265f * float(k) / float(steps);
+                    const float px = mx + rx * std::cos(a), py = my + ry * std::sin(a), t = top ? 0.5f * u : 1.5f * u;
+                    gl_->fill({px - t, py - t, 2 * t, 2 * t}, top ? line : edge);
+                }
+        }
+        if (!locked) return;
         const int tx = st::train::target_x.load(), ty = st::train::target_y.load();
         if (tx < -extra || tx >= 256 + extra) return;
-        const float sx = bottom.w / (256.0f + 2.0f * float(extra)), sy = bottom.h / 192.0f;
         const float cx = bottom.x + (float(tx) + float(extra)) * sx;
         const float cy = bottom.y + float(ty) * sy;
         const float u = std::max(1.0f, sy);  // one DS pixel
