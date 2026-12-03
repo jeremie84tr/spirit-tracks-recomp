@@ -705,9 +705,14 @@ public:
         const bool pointer_on = mode == 1 || (mode == 0 && s_.pad_connected.load());
         // The train (st_train.hpp), with the Train controls setting on "Gamepad": the face buttons are ours there - B /
         // Y the gear lever a notch up / down, A the whistle (held: st_train_update) - and Button actions' pointer
-        // stays away; on "Pointer", the pointer as on the game's other screens. (Read from the player's buttons, before
-        // Layout takes the face buttons from the game; a scripted run's too.)
-        const bool train_pad = s_.train_pad.load() && st::train::active.load();
+        // stays away; on "Pointer", the pointer as on the game's other screens. Only while the train's touch screen
+        // controls run (train_controls_live): a text box (a passenger, Zelda, a sign) or the Game Over screen stops them,
+        // and the pointer comes back to answer it. (Read from the player's buttons, before Layout takes the face buttons
+        // from the game; a scripted run's too.)
+        const bool train_pad = s_.train_pad.load() && st::train::active.load() && train_controls_live();
+        if (train_pad != train_pad_last_ && st::pad_debug())
+            std::fprintf(stderr, "pad: train controls %s (frame %llu)\n", train_pad ? "on" : "off", (unsigned long long)f);
+        train_pad_last_ = train_pad;
         st::train::gamepad = s_.train_pad.load();
         if (train_pad) {
             if (const int step = ((pressed & ntr::KeyB) ? 1 : 0) - ((pressed & ntr::KeyY) ? 1 : 0)) st::train::gear += step;
@@ -1526,6 +1531,14 @@ private:
     bool steer_armed_ = true;  // the left stick was back near the middle since the last rail switch (train_sticks)
     uint64_t drawn_frame_ = 0;  // the emulated frame draw() last showed
 
+    // The train's touch screen controls ran in the last frames (st_train.hpp, controls_frame): not while a text box or
+    // the game over screen holds the touch screen. (Their updates may come every second frame.)
+    static bool train_controls_live() {
+        const uint64_t at = st::train::controls_frame.load();
+        return at != 0 && st::pad_frame() <= at + 3;
+    }
+    bool train_pad_last_ = false;
+
     // The train's cannon can fire now: the game asked for a tap to fire at in the last frames (st_train_cannon).
     static bool cannon_ready() {
         const uint64_t at = st::train::cannon_frame.load();
@@ -1540,7 +1553,7 @@ private:
         if (std::abs(steer) < 300) steer_armed_ = true;
         const bool slide = steer_armed_ && std::abs(steer) > 600;
         if (slide) steer_armed_ = false;
-        const bool on = !touching && st::train::active.load() && st::train::gamepad.load();
+        const bool on = !touching && st::train::active.load() && st::train::gamepad.load() && train_controls_live();
         if (on && slide) st::train::rail_switch = steer > 0 ? 1 : -1;
         const bool look = on && std::hypot(double(look_x), double(look_y)) >= 250.0;  // (a dead zone of 0.25)
         st::train::view_x = look ? look_x : 0;
@@ -2164,6 +2177,8 @@ int main(int argc, char** argv) {
 
     Settings settings = testing ? Settings{} : load_settings(settings_path);
     if (testing) settings.language = kLangEn;  // scripted tests stay deterministic unless --language overrides it
+    // (debugging: ST_PAD_MODE=1 tests Button actions' pointer as with a controller connected, 2 as touch alone)
+    if (const char* e = std::getenv("ST_PAD_MODE"); e && *e) settings.pad_mode = std::clamp(std::atoi(e), 0, 2);
     if (fullscreen_arg) settings.fullscreen = true;
     if (wide_arg) settings.wide = true;
     if (wide21_arg) settings.wide_mode = 2;

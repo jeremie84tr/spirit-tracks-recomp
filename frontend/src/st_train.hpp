@@ -25,6 +25,10 @@
 namespace st::train {
 
 inline std::atomic<bool> active{false};       // the train controls are on (set by the game thread's hook)
+// The frame (st::pad_frame) the train's touch screen controls last ran (st_train_look, called at each of their
+// updates): they stop while a text box (a passenger, Zelda) or the game over screen holds the touch screen, and the
+// pointer comes back for it (main.cpp).
+inline std::atomic<uint64_t> controls_frame{0};
 inline std::atomic<bool> gamepad{true};       // the Train controls setting is "Gamepad" (set by the frontend)
 inline std::atomic<int> gear{0};              // notches to move the lever, + up / - down (frontend -> the hook)
 inline std::atomic<bool> whistle{false};      // A held: the cord pulled (st_train_update)

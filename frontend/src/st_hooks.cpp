@@ -316,6 +316,7 @@ extern "C" void st_train_update(NtrCpu* c) {
 // up to 100 across and 65 up and down, as far as the stick's touch reached before (to the left of the lever and the
 // cord, below the timer, above the bar).
 extern "C" int st_train_look(NtrCpu* c) {
+    st::train::controls_frame = st::pad_frame();
     const int x = st::train::view_x.load(), y = st::train::view_y.load();
     if (A != &kEur || (x == 0 && y == 0) || !st::train::active.load()) return 0;
     const uint32_t cam = c->r[0], touch = c->r[1];
