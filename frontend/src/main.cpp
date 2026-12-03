@@ -56,6 +56,7 @@
 #include "ntr/rom.hpp"
 #include "ntr/runtime.hpp"
 #include "pad_input.hpp"
+#include "perf_log.hpp"
 #include "perf_hint.hpp"
 #include "second_display.hpp"
 #ifdef ST_PC_CLANG
@@ -85,6 +86,16 @@
 #include "embedded_toolchain.hpp"
 #ifdef _WIN32
 namespace st { std::string win_pick_rom(std::string& error); std::string win_exe_path(); }  // win_pick.cpp
+#else
+#include <unistd.h>
+namespace st {
+// The running program's path (Linux: /proc/self/exe; inside an AppImage, the program in its mounted image).
+std::string win_exe_path() {
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    return n > 0 ? std::string(buf, size_t(n)) : std::string();
+}
+}  // namespace st
 #endif
 #endif
 #endif
@@ -153,6 +164,11 @@ constexpr int kWide1610Extra = 26;  // 256 + 2 x 26 = 308 pixels across 192, 16:
 // Start taps it, since the game opens its menu only by touch (issue #24).
 constexpr int kMenuButtonX = 236, kMenuButtonY = 182;
 constexpr int kResumeSlot = 99;  // the state written at quit, for Continue (resume.*)
+// Migrate (PC launcher): a save state made with another ROM of this game, opened with that ROM (migrate\).
+struct Migration {
+    int slot = 0;  // 0: none
+    fs::path rom, module;
+};
 constexpr uint64_t kResumeStaleFrames = 1800;  // a cartridge save after this much play makes the resume state old
 
 // ---- save state slots: <dir>/slot-NN.state, .png (both screens, 256 x 384) and .txt (when, "MM-DD HH:MM") ----------
@@ -291,6 +307,7 @@ struct Settings {
     int train_controls = 0;  // on the train: 0 the gamepad's own (st_train.hpp: lever, whistle, view), 1 Button actions' pointer
     st::ButtonMap buttons = st::default_button_map();  // the pad editor's map (button_map.hpp)
     int language = kLangAuto;  // DS firmware language: -1 auto (system locale), 0-5 explicit DS code
+    bool perf_log = false;  // developer option: the frame timing log in log.txt too (perf_log.hpp)
 };
 
 Settings load_settings(const fs::path& p) {
@@ -323,6 +340,7 @@ Settings load_settings(const fs::path& p) {
         else if (k == "cinema_bars") s.cinema_bars = std::clamp(std::atoi(v.c_str()), 0, 2);
         else if (k == "cinema_dof") s.cinema_dof = std::clamp(std::atoi(v.c_str()), 0, 2);
         else if (k == "interpolate") { if (v == "1" && s.interp == 0) s.interp = 1; }  // (upstream's on / off)
+        else if (k == "perf_log") s.perf_log = v == "1";
         else if (k == "subtitles") s.subtitles = v == "1";
         else if (k == "pad_play") s.pad_play = v == "1";
         else if (k == "pad_mode") s.pad_mode = std::clamp(std::atoi(v.c_str()), 0, 2);
@@ -364,6 +382,7 @@ void save_settings(const fs::path& p, const Settings& s) {
     f << "smooth_cuts=" << (s.smooth_cuts ? 1 : 0) << "\n";
     f << "cinema_bars=" << s.cinema_bars << "\n";
     f << "cinema_dof=" << s.cinema_dof << "\n";
+    f << "perf_log=" << (s.perf_log ? 1 : 0) << "\n";
     f << "subtitles=" << (s.subtitles ? 1 : 0) << "\n";
     f << "pad_play=" << (s.pad_play ? 1 : 0) << "\n";
     f << "pad_mode=" << s.pad_mode << "\n";
@@ -579,6 +598,7 @@ struct Shared {
     std::mutex save_mutex;
     std::vector<uint8_t> save;
     bool save_dirty = false;
+    bool save_backup_pending = false;  // a state was loaded: the file is kept once before the game's next save
 
     std::atomic<int> started{0};  // 1: the game is running; -1: it could not start (start_error)
     std::string start_error;
@@ -619,6 +639,7 @@ public:
     // Continue: load the resume state as soon as the game runs. `resume`: write one when the app quits or goes to the
     // background (not in scripted test runs).
     void set_resume(bool continue_at_start, bool resume) { continue_ = continue_at_start, resume_ = resume; }
+    void set_start_slot(int slot) { start_slot_ = slot; }  // (Migrate: that slot as soon as the game runs)
     void set_gl(st::GlPresenter* gl) { gl_ = gl; }
     uint64_t voice_heard_ = 0;  // the last frame a recorded line was playing (ST_CUTSCENE's skipping)
     uint64_t text_drawn_ = 0, letters_seen_ = 0;  // ...and the last frame a letter was drawn
@@ -633,6 +654,10 @@ public:
             std::memcpy(s_.frame.data() + kW * kH, frame.bottom, sizeof(uint32_t) * kW * kH);
             s_.frame_new = true;
         }
+        // The frame timing log (perf_log.hpp): the game's part and melonDS's rendering. (The picture and its swap are
+        // counted where they are drawn: show_due, present_until.)
+        perf_.game = std::max(0.0, frame.emu_ms - frame.render_ms), perf_.render = frame.render_ms;
+        perf_cutscene_ = frame.gl_texture && frame.hud_absent > 20;  // (the HUD gone: a cutscene)
         // (Smooth 3D, free: pace() shows the frames, on a clock of their own.)
         free_ = gl_ && rt_->video().display_rate;
         if (!free_) set_vsync(false);
@@ -781,6 +806,11 @@ public:
             shot((s_.shot_dir / ("shot-" + std::to_string(SDL_GetTicks()) + ".png")).string());
         }
         if (continue_ && f == 2) continue_ = false, start_load(kResumeSlot);
+        if (start_slot_ && f == 2) {
+            const int slot = start_slot_;
+            start_slot_ = 0;
+            start_load(slot);
+        }
         if (const int slot = s_.state_save.exchange(0)) start_save(slot);
         if (const int slot = s_.state_load.exchange(0)) start_load(slot);
         train_sticks(steer, look_x, look_y, touching);
@@ -873,7 +903,9 @@ public:
         if (dump) std::fwrite(samples, sizeof(int16_t) * 2, frames, dump), std::fflush(dump);
         if (!audio_ || unpaced_ || st::pad::unpaced.load() || s_.fast_forward.load()) return st::voice::skip(frames);
         // Keep at most ~100 ms queued: if the output falls behind (a hitch), drop rather than lag.
-        if (SDL_GetAudioStreamQueued(audio_) > 48000 * 4 / 10) return st::voice::skip(frames);
+        const int queued = SDL_GetAudioStreamQueued(audio_);
+        st::perf::audio(double(queued) * 1000.0 / (48000.0 * 4), queued > 48000 * 4 / 10);
+        if (queued > 48000 * 4 / 10) return st::voice::skip(frames);
         if (st::voice::enabled()) {  // (the cutscenes' voice acting, mixed in: st_voice.hpp)
             mixed_.assign(samples, samples + frames * 2);
             st::voice::mix(mixed_.data(), frames);
@@ -929,14 +961,23 @@ public:
     void on_state_loaded(bool ok, const std::string& error) override {
         const int slot = load_slot_;
         load_slot_ = 0;
+        if (ok) {  // (the state brought its own save memory: the next save the game makes replaces the file)
+            std::lock_guard<std::mutex> lock(s_.save_mutex);
+            s_.save_backup_pending = true;
+        }
         if (ok) {
             st::voice::reset();
             st::hd_text_reset();
             if (!load_hd_text_.empty()) st::hd_text_restore(load_hd_text_);
         }
         load_hd_text_.clear();
-        if (slot == kResumeSlot) return s_.say(ok ? "Continued from where you left off" : "Could not continue: " + error);
-        s_.say(ok ? "Loaded slot " + std::to_string(slot) : "Slot " + std::to_string(slot) + " not loaded: " + error);
+        std::string why = error;
+#ifdef ST_PC_SETUP
+        if (!ok && why.rfind("made with another ROM", 0) == 0)
+            why += ". Migrate in the launcher (Settings, Game files) brings its progress over";
+#endif
+        if (slot == kResumeSlot) return s_.say(ok ? "Continued from where you left off" : "Could not continue: " + why);
+        s_.say(ok ? "Loaded slot " + std::to_string(slot) : "Slot " + std::to_string(slot) + " not loaded: " + why);
     }
 
 private:
@@ -1118,6 +1159,14 @@ private:
             (void)selected, (void)page, (void)capture, (void)bind_focus;
             video_dirty = s_.video_dirty;
             s_.video_dirty = false;
+        }
+        {  // The frame timing log's context: what draws, and whether a cutscene plays (perf_log.hpp).
+            std::string r = !frame.gl_texture ? std::string("Software") : std::string(view.compute ? "Compute " : "OpenGL ") +
+                            std::to_string(frame.scale) + "x" + (frame.wide_extra ? " wide" : "") + smooth_text(view);
+            if (r != perf_renderer_ || perf_cutscene_ != perf_context_cutscene_) {
+                perf_renderer_ = r, perf_context_cutscene_ = perf_cutscene_;
+                st::perf::set_context(r, perf_cutscene_);
+            }
         }
         if (video_dirty) {
             const ntr::VideoSettings vs = video_for(view);
@@ -1403,6 +1452,9 @@ private:
             show_due();
             next_ = now;
             work_start_ = clock::now();
+            perf_end_ = {};
+            perf_.draw = perf_.swap = perf_.wait = 0;
+            st::perf::shown_break();  // (frames shown unpaced are not timed)
             return;
         }
         const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(kFrameSeconds));
@@ -1419,7 +1471,38 @@ private:
         if (next_ > before_wait)
             SDL_DelayPrecise(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(next_ - before_wait).count()));
         work_start_ = clock::now();
+        perf_.wait += std::chrono::duration<double, std::milli>(work_start_ - before_wait).count();
+        // The frame timing log: this frame from the end of the last one's wait to the end of its own, its picture
+        // included (show_due drew it after that wait; Free: present_until drew the frames shown during it). Late: the
+        // wait's time had passed (Free: emulating took more than a DS frame, the shown frames waited for it).
+        if (perf_end_.time_since_epoch().count() != 0 && !s_.paused.load()) {
+            perf_.total = std::chrono::duration<double, std::milli>(work_start_ - perf_end_).count();
+            perf_.late = show ? now - perf_end_ > period : next_ <= now;
+            st::perf::frame(perf_);
+        }
+        else st::perf::shown_break();  // (paused: no frames shown, the next gap starts after the pause)
+        perf_end_ = work_start_;
+        perf_.draw = perf_.swap = perf_.wait = 0;
         show_due();
+    }
+
+    // The frame timing log's words for the smooth 3D: off, 60 fps, or Free at its rate (or the screen's) and vsync.
+    static std::string smooth_text(const Settings& v) {
+        if (v.interp == 1) return " 3D-60fps";
+        if (v.interp != 2) return "";
+        return std::string(" 3D-free ") + (v.display_fps > 0 ? std::to_string(v.display_fps) : std::string("screen")) +
+               (v.vsync ? " vsync" : " no-vsync");
+    }
+
+    // Draws a frame for the screen, its time and swap counted in the frame timing log, and one more frame shown. (From
+    // `start` when given: Free's blended 3D, rendered just before, is part of the picture's time.)
+    void draw_timed(const ntr::Frame& f, uint64_t start = 0) {
+        if (!start) start = SDL_GetTicksNS();
+        draw(f);
+        const double swap = gl_->last_swap_ms();
+        perf_.swap += swap;
+        perf_.draw += std::max(0.0, double(SDL_GetTicksNS() - start) / 1e6 - swap);
+        if (!unpaced_ && !st::pad::unpaced.load() && !s_.fast_forward.load()) st::perf::shown();
     }
 
     // 60 fps or off: the emulated frame, shown at the start of the next one (pace), on the DS's even 59.83 Hz step.
@@ -1430,7 +1513,7 @@ private:
         if (!draw_due_) return;
         draw_due_ = false;
         if (s_.paused.load()) return;
-        draw(last_);
+        draw_timed(last_);
         if (pace_log_)
             std::fprintf(pace_log_, "D %llu %.3f\n", (unsigned long long)frames_,
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pace_t0_).count());
@@ -1471,17 +1554,19 @@ private:
             if (!swap_paced && present_at_ > t)
                 SDL_DelayPrecise(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(present_at_ - t).count()));
             const auto t0 = clock::now();
+            perf_.wait += std::chrono::duration<double, std::milli>(t0 - t).count();  // (the wait for this frame's moment)
             // (Late, after a long emulated frame: blended to now, not to the moment it was due.)
             const auto when = swap_paced ? present_at_ : std::max(present_at_, t0);
             const double x = std::chrono::duration<double>(when - shown).count() / period;
+            const uint64_t draw_start = SDL_GetTicksNS();
             const unsigned tex = rt_->render_between(std::clamp(x, 0.0, 0.999));
             if (tex) {
                 ntr::Frame f = last_;
                 f.gl_texture = tex;
-                draw(f);
+                draw_timed(f, draw_start);
                 shown_ = f;
             } else {
-                draw(last_);
+                draw_timed(last_, draw_start);
                 shown_ = last_;
             }
             have_shown_ = true;
@@ -1523,6 +1608,12 @@ private:
     std::chrono::steady_clock::time_point pace_t0_ = std::chrono::steady_clock::now();
     bool free_ = false;  // smooth 3D, free: pace() shows the frames
     std::chrono::steady_clock::time_point present_at_{};  // when the next frame is shown
+
+    st::perf::Frame perf_;  // this frame's times so far (the frame timing log)
+    bool perf_cutscene_ = false;
+    std::string perf_renderer_;  // (the context last given to the log)
+    bool perf_context_cutscene_ = false;
+    std::chrono::steady_clock::time_point perf_end_{};  // when the last frame's wait ended
 
     st::PerfHint perf_hint_;
     std::chrono::steady_clock::time_point work_start_{};  // when this frame's work began (the end of the last wait)
@@ -1573,6 +1664,7 @@ private:
         st::train::view_y = look ? look_y : 0;
     }  // the HD text saved beside the state being loaded (st_text.hpp)
     bool continue_ = false, resume_ = false;  // (set_resume)
+    int start_slot_ = 0;                     // (set_start_slot)
     bool resume_cleared_ = false;  // the resume state was deleted as older than a cartridge save
     bool resume_pending_ = false;  // the resume state was asked for while another state was being saved
     std::vector<uint32_t> thumb_;        // the picture of the state being saved
@@ -1749,6 +1841,87 @@ fs::path pick_rom_file() {
     return pick.path.empty() ? fs::path() : fs::u8path(pick.path);
 }
 
+bool build_module(const fs::path& data_dir, const fs::path& rom_path, const fs::path& module);
+
+// ---- Migrate: save states made with another ROM of this game (a patched or clean dump) ----
+// A state loads only with the ROM it was made with (its cart id: the header's game code, its CRC above;
+// savestate.cpp). The ROM replaced by Change ROM is kept in rom\previous\ (named by SHA-1) for that.
+
+// The cart id the save states of this ROM carry; 0 when it cannot be read.
+uint32_t rom_state_id(const fs::path& rom) {
+    std::ifstream f(rom, std::ios::binary);
+    uint8_t h[0x160] = {};
+    if (!f.read(reinterpret_cast<char*>(h), sizeof h)) return 0;
+    uint32_t code = 0;
+    std::memcpy(&code, h + 0x0C, 4);
+    return code ^ (uint32_t(h[0x15E] | (h[0x15F] << 8)) << 16);
+}
+
+// The ROM's game code ("AZEE"), "" when it cannot be read.
+std::string rom_game_code(const fs::path& rom) {
+    std::ifstream f(rom, std::ios::binary);
+    char h[16] = {};
+    if (!f.read(h, sizeof h)) return {};
+    return std::string(h + 12, 4);
+}
+
+// The cart id in a save state file's header (magic "NTRS", version, id), 0 when it is not a state.
+uint32_t state_file_id(const fs::path& state) {
+    std::ifstream f(state, std::ios::binary);
+    uint8_t h[12] = {};
+    if (!f.read(reinterpret_cast<char*>(h), sizeof h)) return 0;
+    uint32_t magic = 0, id = 0;
+    std::memcpy(&magic, h, 4);
+    std::memcpy(&id, h + 8, 4);
+    return magic == 0x5354524Eu ? id : 0;
+}
+
+struct ForeignState {
+    int slot = 0;
+    uint32_t id = 0;
+    std::string when;
+};
+
+// The save state slots made with another ROM of this game than `current` (the low half of the id: the same game
+// code start), newest first.
+std::vector<ForeignState> foreign_states(const fs::path& data_dir, uint32_t current) {
+    std::vector<std::pair<fs::file_time_type, ForeignState>> found;
+    std::error_code ec;
+    const fs::path dir = data_dir / "states";
+    for (int slot = 1; current && slot <= kSlots; slot++) {
+        const fs::path state = slot_file(dir, slot, "state");
+        const uint32_t id = state_file_id(state);
+        if (!id || id == current || ((id ^ current) & 0xFFFFu) != 0) continue;
+        std::string when;
+        if (std::ifstream t(slot_file(dir, slot, "txt")); t) std::getline(t, when);
+        found.push_back({fs::last_write_time(state, ec), {slot, id, when.empty() ? "saved" : when}});
+    }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<ForeignState> out;
+    for (const auto& f : found) out.push_back(f.second);
+    return out;
+}
+
+// Keeps a copy of `rom` in rom\previous\ (unless its SHA-1 is `skip_sha1`: the ROM replacing it).
+void keep_previous_rom(const fs::path& data_dir, const fs::path& rom, const std::string& skip_sha1) {
+    std::error_code ec;
+    const std::vector<uint8_t> bytes = read_file(rom);
+    if (bytes.empty()) return;
+    const std::string sha = ntr::to_hex(ntr::sha1(bytes));
+    if (sha == skip_sha1) return;
+    const fs::path dir = data_dir / "rom" / "previous";
+    fs::create_directories(dir, ec);
+    if (!fs::exists(dir / (sha + ".nds"), ec)) fs::copy_file(rom, dir / (sha + ".nds"), ec);
+}
+
+// The kept previous ROM whose save states carry `id`, or none.
+fs::path previous_rom_for(const fs::path& data_dir, uint32_t id) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(data_dir / "rom" / "previous", ec))
+        if (e.path().extension() == ".nds" && rom_state_id(e.path()) == id) return e.path();
+    return {};
+}
+
 // Asks for the ROM (until a supported one or Quit), keeps a copy in the data folder, builds the game with a progress
 // window. Returns false when the player quits or the build fails (after saying why).
 bool first_run_setup(const fs::path& base, const fs::path& data_dir, fs::path& rom_path, const fs::path& module) {
@@ -1762,6 +1935,9 @@ bool first_run_setup(const fs::path& base, const fs::path& data_dir, fs::path& r
             if (known && known->supported && st::select_release(known->game_code)) {
                 if (rom_path != kept) {
                     fs::create_directories(kept.parent_path(), ec);
+                    // (the ROM it replaces: kept in rom\previous\, so states made with it can be migrated)
+                    const std::string new_sha1 = ntr::to_hex(ntr::sha1(rom));
+                    if (fs::exists(kept, ec)) keep_previous_rom(data_dir, kept, new_sha1);
                     std::ofstream(kept, std::ios::binary).write(reinterpret_cast<const char*>(rom.data()),
                                                                 std::streamsize(rom.size()));
                     rom_path = kept;
@@ -1784,6 +1960,12 @@ bool first_run_setup(const fs::path& base, const fs::path& data_dir, fs::path& r
         if (rom_path.empty()) continue;
     }
 
+    return build_module(data_dir, rom_path, module);
+}
+
+// Builds the game from `rom_path` into `module`, with a small progress window; the work files go under `data_dir`
+// (build-tools\, build-work\, opt\: removed afterwards). False after saying why when it fails.
+bool build_module(const fs::path& data_dir, const fs::path& rom_path, const fs::path& module) {
     // ---- build, with a small progress window ----
     SDL_Window* window = SDL_CreateWindow(kTitle, 520, 120, 0);
     SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
@@ -1903,6 +2085,77 @@ void launcher_bug_report(const fs::path& data_dir, const fs::path& rom, const Se
     if (!error.empty()) error_box(error);
 }
 
+void info_box(const std::string& text) {
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, kTitle, text.c_str(), nullptr);
+}
+
+// Migrate: a save state made with another ROM of this game opens with that ROM (kept in rom\previous\, else the player
+// selects it), built beside the game in migrate\. The player saves in the game, and the in-game save (the same for
+// every dump of a release) then plays with the current ROM. `slot` 0: the player picks one (`ask`: the launcher; else
+// --migrate, which only uses a kept ROM). True when `m` is ready to run.
+bool prepare_migration(const fs::path& data_dir, const fs::path& current_rom, int slot, bool ask, Migration& m) {
+    const uint32_t current = rom_state_id(current_rom);
+    const std::string code = rom_game_code(current_rom);
+    const std::vector<ForeignState> states = foreign_states(data_dir, current);
+    if (states.empty()) {
+        const std::string none = "There are no save states here made with another ROM of Spirit Tracks.";
+        if (ask) info_box(none);
+        else error_box(none);
+        return false;
+    }
+    const ForeignState* pick = nullptr;
+    if (slot) {
+        for (const ForeignState& f : states)
+            if (f.slot == slot) pick = &f;
+        if (!pick) return error_box("Slot " + std::to_string(slot) + " was not made with another ROM of this game."), false;
+    } else {
+        const size_t n = std::min<size_t>(states.size(), 6);
+        std::vector<std::string> labels;
+        for (size_t i = 0; i < n; i++) labels.push_back("Slot " + std::to_string(states[i].slot) + " (" + states[i].when + ")");
+        std::vector<SDL_MessageBoxButtonData> buttons;
+        for (size_t i = 0; i < n; i++)
+            buttons.push_back({i == 0 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0u, int(i) + 1, labels[i].c_str()});
+        buttons.push_back({SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel"});
+        const std::string text = std::to_string(states.size()) +
+            " save state(s) here were made with another ROM of Spirit Tracks (a patched or clean dump), so they "
+            "don't load with yours.\n\nPick one: the game opens there with that ROM. Save in the game (Menu, Save), "
+            "then close the game. Your progress is then in your save file, and it plays with your current ROM.";
+        const SDL_MessageBoxData box = {SDL_MESSAGEBOX_INFORMATION, nullptr, kTitle, text.c_str(), int(buttons.size()),
+                                        buttons.data(), nullptr};
+        int choice = 0;
+        if (!SDL_ShowMessageBox(&box, &choice) || choice <= 0) return false;
+        pick = &states[size_t(choice - 1)];
+    }
+    const std::string slot_name = "slot " + std::to_string(pick->slot);
+    fs::path rom = previous_rom_for(data_dir, pick->id);
+    if (rom.empty()) {
+        if (!ask) return error_box("No kept ROM (rom\\previous\\) matches " + slot_name + "."), false;
+        info_box("Select the ROM " + slot_name + " was made with (for example your D-pad + QoL patched dump). A copy is kept for next time.");
+        const fs::path picked = pick_rom_file();
+        if (picked.empty()) return false;
+        std::string why;
+        if (!supported_rom(picked, why)) return error_box(why), false;
+        if (rom_state_id(picked) != pick->id)
+            return error_box(picked.string() + " is not the ROM " + slot_name + " was made with."), false;
+        keep_previous_rom(data_dir, picked, "");
+        rom = previous_rom_for(data_dir, pick->id);
+        if (rom.empty()) rom = picked;
+    }
+    if (rom_game_code(rom) != code)
+        return error_box(slot_name + " is from another region (" + rom_game_code(rom) + ", your ROM is " + code +
+                         "): its save would not be yours."), false;
+    const fs::path dir = data_dir / "migrate", module = dir / "game" / st::default_module_path().filename();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(module.parent_path(), ec);
+    if (!build_module(dir, rom, module)) return false;
+    m.slot = pick->slot, m.rom = rom, m.module = module;
+    if (ask)
+        info_box("The game now opens at " + slot_name + " with that ROM. Save in the game (Menu, Save), then close "
+                 "the game: your save file then has that progress, for your current ROM.");
+    return true;
+}
+
 std::string mib(uintmax_t bytes) { return std::to_string((bytes + (1u << 19)) >> 20) + " MB"; }
 
 std::string u8_string(const fs::path& p) {
@@ -1910,11 +2163,11 @@ std::string u8_string(const fs::path& p) {
     return std::string(s.begin(), s.end());
 }
 
-// 0: quit, 1: start the game, 2: continue from the resume state. `rom_path` becomes the ROM the game was built from
+// 0: quit, 1: start the game, 2: continue from the resume state, 3: Migrate (`migration`). `rom_path` becomes the ROM the game was built from
 // when the player builds again here; game/st_game.id is written after each build (removed when one fails, so the
 // next start builds again). Saves, save states and settings stay.
 int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_path, const fs::path& module, const fs::path& id_path,
-                 const std::string& exe_id) {
+                 const std::string& exe_id, Migration& migration) {
     const fs::path settings_path = data_dir / "settings.ini";
     Settings s = load_settings(settings_path);
     st::launcher::Window win(kTitle, st::kHdFontData, st::kHdFontSize);
@@ -1952,6 +2205,11 @@ int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_p
                                  : "Not built for this version yet: Rebuild game";
         v.data_dir = u8_string(data_dir);
         v.resume_time = resume_time(data_dir / "states");
+        if (const size_t n = rom.empty() ? 0 : foreign_states(data_dir, rom_state_id(rom)).size(); n) {
+            v.can_migrate = true;
+            v.migrate_line = std::to_string(n) + (n == 1 ? " state" : " states") +
+                             " made with another ROM (for example a patched one): open one with it, save in the game";
+        }
         const bool gl = s.gpu && !s.compute;  // (texture filtering: the OpenGL renderer only)
         constexpr int kWideModes[] = {0, 3, 1, 2};  // the Widescreen row: 4:3 (off), 16:10, 16:9, 21:9
         int wide = 0;
@@ -1972,6 +2230,8 @@ int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_p
             {"HD text", {"Off", "On"}, s.hd_text ? 1 : 0, {true, true}},
             // Developer option, for testing only (gameplay bugs may happen; not saved): no 60 fps limit, no sound.
             {"Developer (testing only)", {"60 fps", "Unpaced"}, st::pad::unpaced.load() ? 1 : 0, {true, true}},
+            // Developer option: the frame timing log in log.txt, with each slow frame (for slowdown reports).
+            {"Performance log (developer)", {"Off", "On"}, s.perf_log ? 1 : 0, {true, true}},
         };
         switch (win.run(v)) {
             case st::launcher::Action::Quit: return 0;
@@ -2001,6 +2261,11 @@ int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_p
                 break;
             }
             case st::launcher::Action::ReportBug: launcher_bug_report(data_dir, rom, s); break;
+            case st::launcher::Action::Migrate:
+                win.hide();
+                if (prepare_migration(data_dir, rom, 0, true, migration)) return 3;
+                win.show();
+                break;
             case st::launcher::Action::Changed: {
                 const int c = v.options[size_t(win.changed_option)].chosen;
                 switch (win.changed_option) {
@@ -2016,6 +2281,7 @@ int run_launcher(const fs::path& base, const fs::path& data_dir, fs::path& rom_p
                     case 6: s.fullscreen = c == 1; break;
                     case 7: s.hd_text = c == 1; break;
                     case 8: st::pad::unpaced = c == 1; break;  // (not saved: the next start is paced)
+                    case 9: s.perf_log = c == 1; break;
                     default: break;
                 }
                 save_settings(settings_path, s);
@@ -2035,6 +2301,9 @@ int main(int argc, char** argv) {
     uint64_t exit_after = 0;
     bool fullscreen_arg = false, unpaced = false, read_only_save = false, continue_arg = false, wide_arg = false, wide21_arg = false, wide1610_arg = false;
     bool fps_probe_arg = false, hd_text_arg = false, interp_arg = false, interp_free_arg = false, no_vsync_arg = false, no_smooth_cuts_arg = false, gx_probe_arg = false, gx_check_arg = false, interpolate_arg = false, setup_arg = false, no_launcher_arg = false;
+    int migrate_arg = 0;
+    Migration migration;
+    bool perf_log_arg = false;
     uint64_t gx_dump_arg = 0;
     std::string cinema_arg;
     int display_fps_arg = -1;
@@ -2054,11 +2323,14 @@ int main(int argc, char** argv) {
         else if (a == "--unpaced") unpaced = true;
         else if (a == "--read-only-save") read_only_save = true;
         else if (a == "--continue") continue_arg = true;
+        else if (a == "--start-slot" && has) migration.slot = std::atoi(argv[++i]);  // (Android Migrate: ROM, --module given)
+        else if (a == "--migrate" && has) migrate_arg = std::atoi(argv[++i]);  // (PC: Migrate that slot, no launcher)
         else if (a == "--wide") wide_arg = true;
         else if (a == "--wide21") wide_arg = wide21_arg = true;
         else if (a == "--wide1610") wide_arg = wide1610_arg = true;
         else if (a == "--fps-probe") fps_probe_arg = true;
         else if (a == "--interpolate") interpolate_arg = true;
+        else if (a == "--perf-log") perf_log_arg = true;
         else if (a == "--gx-check") gx_check_arg = true;
         else if (a == "--gx-dump-at-frame" && has) gx_dump_arg = std::strtoull(argv[++i], nullptr, 10);
         else if (a == "--textures" && has) textures_arg = argv[++i];
@@ -2126,7 +2398,10 @@ int main(int argc, char** argv) {
     // No st_game next to the program (a release zip): the game lives in the data folder, built here from the player's
     // ROM on the first start (or with --setup); the ROM is kept there too.
     if (module_path == st::default_module_path() && !fs::exists(module_path, ec)) {
-        module_path = data_dir / "game" / "st_game.dll";
+        module_path = data_dir / "game" / st::default_module_path().filename();  // (st_game.dll, libst_game.so)
+        // (a migration's build of another ROM, left by the last run: Windows keeps the module it loaded until the
+        // program ends, so it is removed here, the next time)
+        if (!migrate_arg) fs::remove_all(data_dir / "migrate", ec);
         if (rom_path.empty() && !fs::exists(base / "rom" / "bkie.nds", ec) && fs::exists(data_dir / "rom" / "bkie.nds", ec))
             rom_path = data_dir / "rom" / "bkie.nds";
         // The built game belongs to the exe that built it (its runtime, recompiler and hook lists): a new exe (an
@@ -2146,10 +2421,16 @@ int main(int argc, char** argv) {
         }
         // The launcher (Change ROM, Rebuild game, settings) before the game; scripted tests and --continue skip it.
         if (!testing && !continue_arg && !no_launcher_arg) {
-            const int chosen = run_launcher(base, data_dir, rom_path, module_path, id_path, exe_id);
+            const int chosen = run_launcher(base, data_dir, rom_path, module_path, id_path, exe_id, migration);
             if (chosen == 0) return 0;
             continue_arg = chosen == 2;
         }
+        if (migrate_arg > 0 && !prepare_migration(data_dir, rom_path.empty() ? kept_rom(data_dir) : rom_path,
+                                                  migrate_arg, false, migration))
+            return 1;
+        // Migrate: the game runs with the state's ROM, built in migrate\ (the save file stays the same one).
+        if (migration.slot && !migration.rom.empty())
+            rom_path = migration.rom, module_path = migration.module, continue_arg = false;
     }
 #endif
     if (rom_path.empty()) rom_path = base / "rom" / "bkie.nds";
@@ -2213,6 +2494,20 @@ int main(int argc, char** argv) {
     }
     if (display_fps_arg >= 0) settings.display_fps = std::min(display_fps_arg, 240);
     if (interpolate_arg && settings.interp == 0) settings.interp = 1;
+    // The frame timing log (perf_log.hpp): always the summaries in perf.txt; the developer option (or --perf-log)
+    // also writes them to the log, with every slow frame and melonDS's render time.
+    // (--perf-log is for this run only, not saved. On Android the launcher's switch passes it: settings.ini's is not used.)
+#ifdef __ANDROID__
+    const bool perf_on = perf_log_arg;
+#else
+    const bool perf_on = perf_log_arg || settings.perf_log;
+#endif
+    st::perf::set_enabled(perf_on);
+    ntr::set_render_timing(perf_on);
+    if (!testing) {
+        st::perf::start(data_dir, std::string(kTitle) + " on " + SDL_GetPlatform() + ", " +
+                                      std::to_string(SDL_GetNumLogicalCPUCores()) + " CPU threads");
+    }
     if (language_arg >= kLangAuto) settings.language = language_arg;
     if (renderer_arg == "gpu" || renderer_arg == "compute") settings.gpu = settings.compute = true;
     else if (renderer_arg == "opengl") settings.gpu = true, settings.compute = false;
@@ -2258,8 +2553,10 @@ int main(int argc, char** argv) {
     shared.state_dir = data_dir / "states";
     st::voice::init(data_dir / "voice");  // (voice acting: none unless voice/index.txt is there)
     Host host(shared, window, audio, std::move(script), exit_after, unpaced);
+    host.set_start_slot(migration.slot);
     // (a benchmark, --exit-after-frames without a script, may start from the resume state: --continue)
-    host.set_resume(continue_arg && script_path.empty(), !testing);
+    // (Migrate writes no resume state: it would be one of the other ROM)
+    host.set_resume(continue_arg && script_path.empty(), !testing && !migration.slot);
 #ifdef __ANDROID__
     const bool lifecycle_watch_registered = SDL_AddEventWatch(watch_android_lifecycle, &shared);
     if (!lifecycle_watch_registered) std::fprintf(stderr, "android: could not register SDL lifecycle event watch: %s\n", SDL_GetError());
@@ -2317,19 +2614,27 @@ int main(int argc, char** argv) {
     open_first_pad();
     auto flush_save = [&] {
         std::vector<uint8_t> data;
+        bool backup = false;
         {
             std::lock_guard<std::mutex> lock(shared.save_mutex);
             if (!shared.save_dirty) return;
             shared.save_dirty = false;
             data = shared.save;
+            backup = shared.save_backup_pending;
+            shared.save_backup_pending = false;
         }
         if (read_only_save) return;
+        if (backup) {  // the first save since a state was loaded: the file as it was, kept
+            std::error_code ec;
+            fs::copy_file(save_path, fs::path(save_path.string() + ".bak-before-state"),
+                          fs::copy_options::overwrite_existing, ec);
+        }
         if (!write_file_atomic(save_path, data)) std::fprintf(stderr, "save: cannot write %s\n", save_path.string().c_str());
     };
     // Quitting: first the resume state (for Continue), at the game's next moment; quit without it after a while.
     uint64_t quit_deadline = 0;
     auto request_quit = [&] {
-        if (testing || shared.started.load() != 1 || quit_deadline || shared.resume_done.load()) {
+        if (testing || migration.slot || shared.started.load() != 1 || quit_deadline || shared.resume_done.load()) {
             shared.quit = true;
             return;
         }
@@ -2338,7 +2643,10 @@ int main(int argc, char** argv) {
     };
 #ifndef __ANDROID__
     // (On the phone the start screen has a Continue button.)
-    if (!testing && !continue_arg && !resume_time(shared.state_dir).empty())
+    if (migration.slot)
+        shared.say("Migrating slot " + std::to_string(migration.slot) +
+                       ": save in the game (Menu, Save), then close the game", 24 * 3600 * 1000);
+    else if (!testing && !continue_arg && !resume_time(shared.state_dir).empty())
         shared.say("F9: continue from where you quit", 8000);
 #endif
 #ifndef __ANDROID__
@@ -2444,6 +2752,7 @@ int main(int argc, char** argv) {
             // The report file in the data folder, then the folder and GitHub's new-issue page (the browser over a
             // windowed game).
             if (!testing) save_settings(settings_path, settings);
+            st::perf::flush();  // (the report has the frame timing too)
             st::BugReportInfo info{data_dir, known->game_code, known->description, rom_sha1, renderer_text(settings)};
             std::string report_error;
             const fs::path report = st::write_bug_report(info, report_error);
@@ -2766,7 +3075,7 @@ int main(int argc, char** argv) {
         st::pad::gpu_failed = shared.gpu_failed.load();
         if (st::pad::resume_request.exchange(false)) {  // (the phone's Quit, before it ends the app)
             shared.resume_done = false;
-            if (testing || shared.started.load() != 1) shared.resume_done = true;
+            if (testing || migration.slot || shared.started.load() != 1) shared.resume_done = true;
             else shared.state_save = kResumeSlot;
         }
         st::pad::resume_done = shared.resume_done.load();
@@ -2897,8 +3206,19 @@ int main(int argc, char** argv) {
     if (lifecycle_watch_registered) SDL_RemoveEventWatch(watch_android_lifecycle, &shared);
 #endif
     flush_save();
+    if (migration.slot) {  // (the other ROM's game, built for this; the ROM itself stays in rom\previous\)
+        std::error_code mec;
+        fs::remove_all(data_dir / "migrate", mec);
+#ifndef __ANDROID__
+        if (!testing)
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, kTitle,
+                                     "Migration finished. If you saved in the game, start it again and load your "
+                                     "file from the title screen (Start game, not Continue).", window);
+#endif
+    }
     if (shared.started == -1) error_box(shared.start_error, window);
     if (!testing) save_settings(settings_path, settings);
+    st::perf::flush();
     const int rc = shared.started == -1 ? 1 : shared.exit_code;
     if (rc != 0 && ntr::last_fatal()[0]) error_box(std::string("The game stopped: ") + ntr::last_fatal(), window);
     if (pad) SDL_CloseGamepad(pad);
