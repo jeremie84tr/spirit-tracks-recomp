@@ -573,8 +573,13 @@ void Streams::update_focus(const Scene& prev, const Scene& scene) {
     const bool held = f.age <= kFocusHold;
     // (Nothing moved for a while: the still object nearest the middle, else the middle.)
     const double tu = held ? f.u : still.on ? still.u : 0.5, tv = held ? f.v : still.on ? still.v : 0.55;
-    f.su += (tu - f.su) * kFocusGlide;
-    f.sv += (tv - f.sv) * kFocusGlide;
+    // On the target as it moves; another target (away from this one): in a line from where the point is.
+    if (std::hypot((tu - f.tu) * 1.5, tv - f.tv) >= kFocusFar) f.fu = f.su, f.fv = f.sv, f.trans = 0, ++f.transition;
+    f.tu = tu, f.tv = tv;
+    f.trans = std::min(1.0, f.trans + 1.0 / kFocusTransition);
+    const double ease = focus_ease(f.trans);
+    f.su = f.fu + (tu - f.fu) * ease;
+    f.sv = f.fv + (tv - f.fv) * ease;
     if (joined) {  // (one view: both screens' scenes follow the same point)
         Focus& o = focus_[scene.swap ? 0 : 1];
         std::vector<Entry> keep = std::move(o.last);

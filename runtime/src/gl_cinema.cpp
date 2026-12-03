@@ -97,17 +97,18 @@ float near_coc_at(vec2 p, float focus) {
 }
 )";
 
-// The depth in focus (one pixel): towards the depth at the point in focus by uRate of the way (in proportion: a
-// focus pull, as fast from 2 to 4 units as from 20 to 40), from the one the frame before had (uPrevFocus).
+// The depth in focus (one pixel): the depth at the target (uFocusPoint here), as it is; while the target changes, from
+// the depth in focus then to the new target's by uMix of the way (in proportion: a focus pull, as fast from 2 to 4
+// units as from 20 to 40).
 constexpr const char* kFocusFragment = R"(
 out vec4 color;
-uniform sampler2D uPrevFocus;
-uniform float uRate;
+uniform sampler2D uFromFocus;  // the depth in focus when the target changed
+uniform float uMix;            // how far from it to the target's (1: on the target)
 
 void main() {
     float now = max(focus_here(), 1e-6);
-    float was = max(unpack_depth(texelFetch(uPrevFocus, ivec2(0, 0), 0)), 1e-6);
-    color = pack_depth(uRate >= 1.0 ? now : exp(mix(log(was), log(now), uRate)));
+    float from = max(unpack_depth(texelFetch(uFromFocus, ivec2(0, 0), 0)), 1e-6);
+    color = pack_depth(uMix >= 1.0 ? now : exp(mix(log(from), log(now), uMix)));
 }
 )";
 
@@ -326,9 +327,9 @@ void GlCinema::release() {
     if (copy_tex_) glDeleteTextures(1, &copy_tex_);
     if (tile_tex_) glDeleteTextures(1, &tile_tex_);
     if (focus_program_) glDeleteProgram(focus_program_);
-    if (focus_tex_[0]) glDeleteTextures(2, focus_tex_);
+    if (focus_tex_[0]) glDeleteTextures(3, focus_tex_);
     program_ = tile_program_ = focus_program_ = vao_ = fb_ = copy_fb_ = copy_tex_ = tile_tex_ = 0;
-    focus_tex_[0] = focus_tex_[1] = 0;
+    focus_tex_[0] = focus_tex_[1] = focus_tex_[2] = 0;
     w_ = h_ = tile_w_ = tile_h_ = 0;
 }
 
@@ -359,6 +360,7 @@ bool GlCinema::ensure(int w, int h, int tile) {
         glGenFramebuffers(1, &copy_fb_);
         focus_tex_[0] = make_texture(1, 1, GL_NEAREST);
         focus_tex_[1] = make_texture(1, 1, GL_NEAREST);
+        focus_tex_[2] = make_texture(1, 1, GL_NEAREST);
         focus_fresh_ = true;
     }
     if (w != w_ || h != h_) {
@@ -439,20 +441,28 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
             glUniform1i(glGetUniformLocation(prog, "uMixed"), mixed);
         };
         if (radius > 0) {
-            // The depth in focus.
+            // The depth in focus. A new target: the depth in focus now is where the change starts from.
+            if (focus_transition_ != transition_seen_ && !focus_fresh_) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, copy_fb_);
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, focus_tex_[1 - focus_cur_], 0);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_);
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, focus_tex_[2], 0);
+                glBlitFramebuffer(0, 0, 1, 1, 0, 0, 1, 1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            }
+            transition_seen_ = focus_transition_;
             glBindFramebuffer(GL_FRAMEBUFFER, fb_);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, focus_tex_[focus_cur_], 0);
             glDrawBuffers(1, &attachment);
             glViewport(0, 0, 1, 1);
             glActiveTexture(GL_TEXTURE3);
-            glBindTexture(GL_TEXTURE_2D, focus_tex_[1 - focus_cur_]);
+            glBindTexture(GL_TEXTURE_2D, focus_tex_[2]);
             glBindSampler(3, 0);
             glUseProgram(focus_program_);
             glUniform1i(glGetUniformLocation(focus_program_, "uDepth"), 1);
             bind_mix(focus_program_);
-            glUniform1i(glGetUniformLocation(focus_program_, "uPrevFocus"), 3);
-            glUniform2f(glGetUniformLocation(focus_program_, "uFocusPoint"), focus_x_, focus_y_);
-            glUniform1f(glGetUniformLocation(focus_program_, "uRate"), focus_fresh_ ? 1.0f : 0.12f);
+            glUniform1i(glGetUniformLocation(focus_program_, "uFromFocus"), 3);
+            glUniform2f(glGetUniformLocation(focus_program_, "uFocusPoint"), target_x_, target_y_);
+            glUniform1f(glGetUniformLocation(focus_program_, "uMix"), focus_fresh_ ? 1.0f : focus_mix_);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             glBindTexture(GL_TEXTURE_2D, focus_tex_[focus_cur_]);
             focus_cur_ = 1 - focus_cur_;

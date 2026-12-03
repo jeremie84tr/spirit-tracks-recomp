@@ -30,12 +30,17 @@ public:
     // The GL context was made again (another renderer): its objects are gone, make them again when next needed.
     void forget() {
         program_ = tile_program_ = focus_program_ = vao_ = fb_ = copy_fb_ = copy_tex_ = tile_tex_ = 0;
-        focus_tex_[0] = focus_tex_[1] = 0;
+        focus_tex_[0] = focus_tex_[1] = focus_tex_[2] = 0;
         w_ = h_ = tile_w_ = tile_h_ = 0, failed_ = false, focus_fresh_ = true;
     }
-    // Where the depth of field focuses, in the picture's 0-1 (y down): its middle a little low by default.
-    // The depth in focus eases towards the one there (a focus pull, about a quarter of a second).
-    void set_focus_point(float x, float y) { focus_x_ = x, focus_y_ = y; }
+    // Where the depth of field focuses, in the picture's 0-1 (y down): its middle a little low by default. `x`, `y`:
+    // the point shown (the debug views); `target_x`, `target_y`: where the depth in focus is taken. `mix`: while the
+    // target changes, how far the depth in focus is from the one it had then to the target's (1: the target's);
+    // `transition`: a new value starts a change.
+    void set_focus_point(float x, float y, float target_x, float target_y, float mix, int transition) {
+        focus_x_ = x, focus_y_ = y, target_x_ = target_x, target_y_ = target_y, focus_mix_ = mix;
+        focus_transition_ = transition;
+    }
     // ST_DOF_DEBUG: the debug views (1-5) instead of the picture; and the objects the focus considered, drawn on them.
     static int debug_view();
     // (Each u, v on the picture and its kind: 0 an object it saw, 1 a candidate, 2 the one chosen.)
@@ -48,11 +53,13 @@ private:
     float bars_ = 0, dof_ = 0;  // 0 to 1: how far in
     unsigned program_ = 0, vao_ = 0, fb_ = 0, copy_fb_ = 0, copy_tex_ = 0;
     unsigned tile_program_ = 0, tile_tex_ = 0;  // the foreground's largest blur, a tile a pixel
-    unsigned focus_program_ = 0, focus_tex_[2] = {0, 0};  // the depth in focus: this frame's and the last one's
+    unsigned focus_program_ = 0, focus_tex_[3] = {0, 0, 0};  // the depth in focus: this frame's, the last one's, and
+                                                             // the one when the target last changed
     int focus_cur_ = 0;
     bool focus_fresh_ = true;  // no depth in focus from the frame before: take the one there
     int w_ = 0, h_ = 0, tile_w_ = 0, tile_h_ = 0;
-    float focus_x_ = 0.5f, focus_y_ = 0.55f;
+    float focus_x_ = 0.5f, focus_y_ = 0.55f, target_x_ = 0.5f, target_y_ = 0.55f, focus_mix_ = 1;
+    int focus_transition_ = 0, transition_seen_ = 0;
     std::vector<std::array<float, 3>> spots_;
     bool failed_ = false;
 };

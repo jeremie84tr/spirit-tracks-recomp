@@ -405,9 +405,10 @@ void RuntimeImpl::end_frame() {
         frame.hud_absent = melonDS::FfccHudSeen;
         // (Bars and blur coming in or going out: the 3D is drawn again with them even if the scene did not change.)
         if (cinema_ && gx_ && gx_->find_focus) {
-            float u = 0, v = 0;
-            gx_->focus_point(u, v);
-            cinema_->set_focus_point(u, v);
+            float u = 0, v = 0, tu = 0, tv = 0, mix = 1;
+            int transition = 0;
+            gx_->focus_point(u, v, tu, tv, mix, transition);
+            cinema_->set_focus_point(u, v, tu, tv, mix, transition);
             if (cinema_->debug_view()) {
                 gx_->show_spots = true;
                 std::vector<std::array<float, 3>> s;
