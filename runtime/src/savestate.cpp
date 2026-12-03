@@ -231,7 +231,11 @@ bool RuntimeImpl::load_state_now(std::string& error) {
     u32 melon_len = h.u32v();
     if (!h.ok || magic != kStateMagic) return error = "not a save state", false;
     if (version != 1 && version != kStateVersion) return error = "a save state from another version of the program", false;
-    if (id != cart_id()) return error = "a save state of another game or release", false;
+    // (the low half of the id is the game code's first two letters: the same game, another dump or release)
+    if (id != cart_id())
+        return error = ((id ^ cart_id()) & 0xFFFFu) == 0 ? "made with another ROM of this game (a patched or clean dump)"
+                                                        : "a save state of another game or release",
+               false;
     if (h.at + size_t(rt_len) + melon_len != data.size()) return error = "the save state file is incomplete", false;
     Reader r{data.data() + h.at, rt_len};
     const u8* melon = data.data() + h.at + rt_len;
@@ -242,7 +246,10 @@ bool RuntimeImpl::load_state_now(std::string& error) {
         melon_len = u32(unpacked.size());
     }
 
-    // The cartridge's save memory stays as it is: the state's copy would roll back the player's own save.
+    // The cartridge's save memory comes back with the state: the game's RAM holds what it knows of its save (which
+    // copy is current, the files' contents), and a save memory from another moment makes its next save a mix of
+    // both, which it then calls corrupted. (The player's file changes only when the game saves after this:
+    // WriteNDSSave, kept by the frontend once beforehand.) On failure the console and the save memory are put back.
     auto& slot = nds->NDSCartSlot;
     std::vector<u8> sram;
     if (slot.GetSaveMemory()) sram.assign(slot.GetSaveMemory(), slot.GetSaveMemory() + slot.GetSaveMemoryLength());
@@ -265,7 +272,6 @@ bool RuntimeImpl::load_state_now(std::string& error) {
         nds->ARM9ClockShift = shift_now;
         return error = "melonDS could not load the save state", false;
     }
-    keep_sram();
     loading_state = false;
 
     for (u32& v : cpu.r) v = r.u32v();
