@@ -415,6 +415,7 @@ void RuntimeImpl::end_frame() {
                 cinema_->set_focus_spots(std::move(s));
             }
         }
+        if (gx_) gx_->cutscene = melonDS::FfccHudSeen > 20;
         if (cinema_ && cinema_->frame(melonDS::FfccHudSeen > 20)) n.GPU.GPU3D.RenderFrameIdentical = false;
         if (melonDS::FfccHudEdges) {
             frame.hud_moves = std::clamp(melonDS::FfccHudMovedCount, 0, 32);

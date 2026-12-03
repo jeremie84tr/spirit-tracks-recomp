@@ -79,6 +79,11 @@ public:
     // platform to behind the train), the view goes from the old shot to the game's camera over kCutFrames frames,
     // turning about the points each looks at, instead of cutting. Not across a fade to somewhere else.
     bool smooth_cuts = false;
+    // In cutscenes (the game's HUD gone: runtime.cpp), a cut is kept unless nearly everything is still in its place:
+    // between two shots the game moves its characters where the next shot wants them, and a camera gliding while
+    // they jump looked wrong. Elsewhere a few objects in place are enough (the train leaving a station).
+    bool cutscene = false;
+    static constexpr double kCutSamePlace = 0.15, kCutSamePlaceCutscene = 0.9;
     static constexpr int kCutFrames = 42;  // 0.7 s
 
     // The depth of field's focus: on each new scene, the object that moves nearest the middle of the picture
@@ -187,6 +192,12 @@ private:
         std::vector<Entry> last;  // the screen's scene before
         std::vector<FocusSpot> spots;  // (show_spots: the objects it saw in the last scene, on the picture)
     } focus_[2];                  // each screen's (Scene::swap)
+    // (A joined view: each screen's scene finds its own object; the better of the two latest is followed, else the
+    // two screens' alternate and neither is ever confirmed. On the joined picture.)
+    struct Pick {
+        bool on = false;
+        double u = 0, v = 0, score = 0;
+    } focus_pick_[2];
     int focus_split_seen_ = 0;
     bool focus_log_ = false;
     double between_x_ = 0;  // (render_between: x of the frame being drawn)

@@ -528,13 +528,23 @@ void Streams::update_focus(const Scene& prev, const Scene& scene) {
     if (joined) hu = 0.5 + (hu - 0.5) * 2, hv = (hv - half) * 2;
     std::string why;
     double u = 0, v = 0;
-    const bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr,
-                                                       show_spots ? &f.spots : nullptr);
+    double score = 0;
+    bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr,
+                                                 show_spots ? &f.spots : nullptr, 0.5, joined ? (0.5 - half) * 2 : 0.5,
+                                                 &score);
+    if (found && joined) u = 0.5 + (u - 0.5) / 2, v = half + v / 2;
+    if (joined) {
+        Pick& mine = focus_pick_[scene.swap ? 1 : 0];
+        const Pick& other = focus_pick_[scene.swap ? 0 : 1];
+        mine = {found, u, v, score};
+        if (other.on && (!found || other.score < score)) found = true, u = other.u, v = other.v;
+    } else {
+        focus_pick_[0].on = focus_pick_[1].on = false;
+    }
     if (joined)
         for (FocusSpot& s : f.spots) s.u = float(0.5 + (s.u - 0.5) / 2), s.v = float(half + s.v / 2);
     f.last = scene.entries;
     if (found) {
-        if (joined) u = 0.5 + (u - 0.5) / 2, v = half + v / 2;
         const auto apart = [](double x0, double y0, double x1, double y1) { return std::hypot((x0 - x1) * 1.5, y0 - y1); };
         if (f.age > kFocusHold || apart(u, v, f.u, f.v) < kFocusFar) {
             f.u = u, f.v = v, f.age = 0, f.pending = 0;  // (the same object, or nothing followed)
@@ -570,7 +580,7 @@ void Streams::check_cut(const Scene& prev, const Scene& scene) {
     double from_depth = middle_depth_of(prev.entries), to_depth = middle_depth_of(scene.entries);
     if (std::isnan(from_depth)) from_depth = -12;
     if (std::isnan(to_depth)) to_depth = from_depth;
-    if (place < 0.15 || !cams) {
+    if (place < (cutscene ? kCutSamePlaceCutscene : kCutSamePlace) || !cams) {
         if (tracing())
             std::fprintf(trace_, "vb %llu: camera cut, not smoothed (%.0f%% of the objects in the same place)\n",
                          (unsigned long long)vblanks_, place * 100);

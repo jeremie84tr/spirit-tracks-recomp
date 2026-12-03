@@ -1496,7 +1496,8 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
 }  // namespace
 
 bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
-                  double& v, std::string* why, std::vector<FocusSpot>* spots_out) {
+                  double& v, std::string* why, std::vector<FocusSpot>* spots_out, double mid_u, double mid_v,
+                  double* score_out) {
     if (spots_out) spots_out->clear();
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
     const std::vector<Spot> sa = spots(a, ca), sb = spots(b, cb);
@@ -1515,6 +1516,19 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
             common[k] = d[k][d[k].size() / 2];
         }
     }
+    // How far the scenery slides across the picture (the median screen move): a camera that follows a subject (the
+    // opening's train: the world goes by, the train, Link and Zelda stay put in the picture). What then stays in its
+    // place in the picture is what the camera follows, a subject as much as what moves on its own.
+    double slide = 0;
+    {
+        std::vector<double> m;
+        for (const auto& [i, j] : pairs)
+            if (sa[i].seen && sb[j].seen) m.push_back(std::hypot((sb[j].u - sa[i].u) * 1.5, sb[j].v - sa[i].v));
+        if (!m.empty()) {
+            std::nth_element(m.begin(), m.begin() + long(m.size() / 2), m.end());
+            slide = m[m.size() / 2];
+        }
+    }
     double best = 1e9;
     size_t chosen = SIZE_MAX;
     for (const auto& [i, j] : pairs) {
@@ -1525,9 +1539,15 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
         if (y.u < 0.05 || y.u > 0.95 || y.v < 0.08 || y.v > 0.92) continue;
         double moved = 0;
         for (size_t k = 0; k < 3; k++) moved = std::max(moved, std::abs(y.at[k] - x.at[k] - common[k]));
+        // Followed: the scenery slid by more than 1% of the picture, this one by under a fifth of that, and kept its
+        // distance (within 5%).
+        const bool followed = x.seen && slide > 0.01 &&
+                              std::hypot((y.u - x.u) * 1.5, y.v - x.v) < slide * 0.2 &&
+                              std::abs(y.depth - x.depth) < 0.05 * y.depth;
         // (Moved across the view: a fraction of its distance. Not by half a unit or more: another object.)
-        if (moved / y.depth < 0.002 || moved >= 0.5) continue;
-        double score = std::hypot((y.u - 0.5) * 1.5, y.v - 0.5);
+        if (!followed && (moved / y.depth < 0.002 || moved >= 0.5)) continue;
+        double score = std::hypot((y.u - mid_u) * 1.5, y.v - mid_v);
+        if (followed) score -= 0.15;  // (the subject: before what flies by, smoke puffs and sparkles)
         if (std::hypot((y.u - held_u) * 1.5, y.v - held_v) < 0.08) score -= 0.1;  // (what it followed: keep it)
         if (why) {
             char line[160];
@@ -1539,6 +1559,7 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
         if (score < best) best = score, u = y.u, v = y.v, chosen = spots_out ? spots_out->size() - 1 : SIZE_MAX;
     }
     if (spots_out && chosen < spots_out->size()) (*spots_out)[chosen].kind = 2;
+    if (score_out) *score_out = best;
     return best < 1e9;
 }
 

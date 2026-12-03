@@ -9,6 +9,7 @@
 
 namespace melonDS {
 extern int FfccTranslucentDepth;  // (third_party/CMakeLists.txt: the depth given to post() has the translucent polygons)
+extern unsigned FfccDofBackTex, FfccDofAlphaTex;  // (and the opaque depth, the frontmost translucent alpha; 0: none)
 }
 
 namespace ntr {
@@ -43,7 +44,10 @@ void main() {
 // w-buffer: the depth goes with the distance, so |1 - focus / d| is how far out of focus a pixel is (thin lens:
 // |w - w_focus| / w). In front of the depth in focus is the foreground (near), behind it the background.
 constexpr const char* kCommon = R"(
-uniform sampler2D uDepth;
+uniform sampler2D uDepth;  // the depth with the translucent polygons (smoke, steam)
+uniform sampler2D uBack;   // the depth without them
+uniform sampler2D uAlpha;  // the frontmost translucent polygon's alpha (.a; 0: none there)
+uniform int uMixed;        // (0: no uBack, uAlpha: uDepth alone)
 uniform sampler2D uFocus;  // the depth in focus, eased from frame to frame (kFocusFragment), packed in a pixel's bytes
 uniform vec2 uFocusPoint;
 
@@ -58,7 +62,9 @@ float focus_here() {
     float focus = 1.0;
     for (int y = -1; y <= 1; y++)
         for (int x = -1; x <= 1; x++) {
-            float d = texture(uDepth, uFocusPoint + vec2(float(x) * 0.04, float(y) * 0.05)).r;
+            vec2 p = uFocusPoint + vec2(float(x) * 0.04, float(y) * 0.05);
+            float d = texture(uDepth, p).r;
+            if (uMixed != 0 && texture(uAlpha, p).a < 0.5) d = texture(uBack, p).r;  // (see through faint smoke)
             if (d > 0.0) focus = min(focus, d);  // (0: a screen element, not the scene)
         }
     return focus;
@@ -74,6 +80,21 @@ float coc(float d, float focus) {
 
 // The foreground's blur only (0 at and behind the depth in focus).
 float near_coc(float d, float focus) { return d < focus ? coc(d, focus) : 0.0; }
+
+// A pixel's blur where a translucent polygon is in front: the mix, by its alpha, of its own and that of what is behind
+// it (thin smoke blurs mostly as the tower behind it, thick smoke as itself).
+float coc_at(vec2 p, float focus) {
+    float front = coc(texture(uDepth, p).r, focus);
+    if (uMixed == 0) return front;
+    float a = texture(uAlpha, p).a;
+    return a <= 0.0 ? front : mix(coc(texture(uBack, p).r, focus), front, a);
+}
+float near_coc_at(vec2 p, float focus) {
+    float front = near_coc(texture(uDepth, p).r, focus);
+    if (uMixed == 0) return front;
+    float a = texture(uAlpha, p).a;
+    return a <= 0.0 ? front : mix(near_coc(texture(uBack, p).r, focus), front, a);
+}
 )";
 
 // The depth in focus (one pixel): towards the depth at the point in focus by uRate of the way (in proportion: a
@@ -103,7 +124,7 @@ void main() {
     float near = 0.0;
     for (int y = 0; y < 4; y++)
         for (int x = 0; x < 4; x++)
-            near = max(near, near_coc(texture(uDepth, corner + (vec2(x, y) + 0.5) / 4.0 * uTileUv).r, focus));
+            near = max(near, near_coc_at(corner + (vec2(x, y) + 0.5) / 4.0 * uTileUv, focus));
     color = vec4(near, 0.0, 0.0, 1.0);
 }
 )";
@@ -157,7 +178,7 @@ void main() {
     }
     float focus = focus_depth();
     float d = texture(uDepth, uv).r;
-    float own = coc(d, focus);
+    float own = coc_at(uv, focus);
     float reach = 0.0;  // the largest foreground blur that can reach here
     for (int y = -1; y <= 1; y++)
         for (int x = -1; x <= 1; x++)
@@ -205,7 +226,7 @@ void main() {
             vec2 o = vec2(cos(a), sin(a)) * t * uRadius * own;
             vec2 p = uv + o * uTexel;
             vec4 s = texture(uColor, p);
-            float sc = coc(texture(uDepth, p).r, focus);
+            float sc = coc_at(p, focus);
             float w = clamp(sc * uRadius - length(o) + 1.0, 0.0, 1.0) * step(0.002, s.a);
             sum += s.rgb * w;
             weight += w;
@@ -227,7 +248,7 @@ void main() {
             vec2 o = vec2(cos(a), sin(a)) * t * wide;
             vec2 p = uv + o * uTexel;
             vec4 s = texture(uColor, p);
-            float sc = near_coc(texture(uDepth, p).r, focus) * uRadius;
+            float sc = near_coc_at(p, focus) * uRadius;
             float w = clamp(sc - length(o) + 1.0, 0.0, 1.0) * step(0.002, s.a) * step(0.5, sc);
             sum += s.rgb * w;
             taps += w;
@@ -359,6 +380,7 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
     // The GL state the 3D renderer and the compositor after it rely on.
     GLint fb_draw = 0, fb_read = 0, program = 0, vao = 0, tex0 = 0, tex1 = 0, tex2 = 0, tex3 = 0, active_tex = 0;
     GLint viewport[4] = {}, sampler0 = 0, sampler1 = 0, sampler2 = 0, sampler3 = 0;
+    GLint tex4 = 0, tex5 = 0, sampler4 = 0, sampler5 = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb_draw);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &fb_read);
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
@@ -377,6 +399,12 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
     glActiveTexture(GL_TEXTURE3);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex3);
     glGetIntegerv(GL_SAMPLER_BINDING, &sampler3);
+    glActiveTexture(GL_TEXTURE4);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex4);
+    glGetIntegerv(GL_SAMPLER_BINDING, &sampler4);
+    glActiveTexture(GL_TEXTURE5);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex5);
+    glGetIntegerv(GL_SAMPLER_BINDING, &sampler5);
     const GLboolean depth_test = glIsEnabled(GL_DEPTH_TEST), stencil_test = glIsEnabled(GL_STENCIL_TEST),
                     blend = glIsEnabled(GL_BLEND), scissor = glIsEnabled(GL_SCISSOR_TEST);
 
@@ -397,6 +425,19 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, depth);
         glBindSampler(1, 0);
+        // The translucent polygons' alpha, and the depth behind them: units 4, 5.
+        const int mixed = melonDS::FfccDofAlphaTex && melonDS::FfccDofBackTex && depth != melonDS::FfccDofBackTex;
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, mixed ? melonDS::FfccDofBackTex : depth);
+        glBindSampler(4, 0);
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, mixed ? melonDS::FfccDofAlphaTex : depth);
+        glBindSampler(5, 0);
+        const auto bind_mix = [&](GLuint prog) {
+            glUniform1i(glGetUniformLocation(prog, "uBack"), 4);
+            glUniform1i(glGetUniformLocation(prog, "uAlpha"), 5);
+            glUniform1i(glGetUniformLocation(prog, "uMixed"), mixed);
+        };
         if (radius > 0) {
             // The depth in focus.
             glBindFramebuffer(GL_FRAMEBUFFER, fb_);
@@ -408,6 +449,7 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
             glBindSampler(3, 0);
             glUseProgram(focus_program_);
             glUniform1i(glGetUniformLocation(focus_program_, "uDepth"), 1);
+            bind_mix(focus_program_);
             glUniform1i(glGetUniformLocation(focus_program_, "uPrevFocus"), 3);
             glUniform2f(glGetUniformLocation(focus_program_, "uFocusPoint"), focus_x_, focus_y_);
             glUniform1f(glGetUniformLocation(focus_program_, "uRate"), focus_fresh_ ? 1.0f : 0.12f);
@@ -422,6 +464,7 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
             glViewport(0, 0, tile_w_, tile_h_);
             glUseProgram(tile_program_);
             glUniform1i(glGetUniformLocation(tile_program_, "uDepth"), 1);
+            bind_mix(tile_program_);
             glUniform1i(glGetUniformLocation(tile_program_, "uFocus"), 3);
             glUniform2f(glGetUniformLocation(tile_program_, "uFocusPoint"), focus_x_, focus_y_);
             glUniform2f(glGetUniformLocation(tile_program_, "uTileUv"), tile_u, tile_v);
@@ -447,6 +490,7 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
         glBindSampler(2, 0);
         glUniform1i(glGetUniformLocation(program_, "uColor"), 0);
         glUniform1i(glGetUniformLocation(program_, "uDepth"), 1);
+        bind_mix(program_);
         glUniform1i(glGetUniformLocation(program_, "uTiles"), 2);
         glUniform1i(glGetUniformLocation(program_, "uFocus"), 3);
         glUniform2f(glGetUniformLocation(program_, "uTileUv"), tile_u, tile_v);
@@ -487,6 +531,12 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, GLuint(tex3));
     glBindSampler(3, GLuint(sampler3));
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, GLuint(tex4));
+    glBindSampler(4, GLuint(sampler4));
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, GLuint(tex5));
+    glBindSampler(5, GLuint(sampler5));
     glActiveTexture(GLenum(active_tex));
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     if (depth_test) glEnable(GL_DEPTH_TEST);
