@@ -1484,7 +1484,10 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
             for (int j = 0; j < 3; j++) w[size_t(j)] += ci.t[size_t(j)];
             s.at = w, s.placed = true;
         }
-        if (((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3) s.solid = false;
+        // (Not solid: a translucent polygon, a shadow, or a texture with translucent texels, A3I5 or A5I3: smoke,
+        // steam, sparkles, often drawn at full alpha with such a texture. Not what the focus follows.)
+        const uint32_t format = (d.tex >> 26) & 7;
+        if (((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3 || format == 1 || format == 6) s.solid = false;
         if (d.w <= 0) continue;
         s.u += d.x / 256.0, s.v += d.y / 192.0, s.depth += -d.view[2], ++n[k];
     }
