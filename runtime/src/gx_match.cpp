@@ -144,23 +144,38 @@ bool jumped(const std::vector<Entry>& a, size_t ia, const std::vector<Entry>& b,
     return false;
 }
 
-// The camera: the first matrix load in position mode (a change of the projection is checked on its own:
-// projection_jumped).
-size_t camera_load(const std::vector<Entry>& e) {
-    uint32_t mode = 0;
-    for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
-        if (e[i].op == 0x10) mode = e[i].param & 3;
-        if ((e[i].op == 0x16 || e[i].op == 0x17) && (mode == 1 || mode == 2)) return i;
-    }
-    return SIZE_MAX;
-}
-
 // The projection: the first matrix load in projection mode.
 size_t projection_load(const std::vector<Entry>& e) {
     uint32_t mode = 0;
     for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
         if (e[i].op == 0x10) mode = e[i].param & 3;
         if ((e[i].op == 0x16 || e[i].op == 0x17) && mode == 0) return i;
+    }
+    return SIZE_MAX;
+}
+
+// The camera: the matrix loaded in position mode right after the projection (NitroSDK's way: the projection, then
+// the camera, only mode switches, stores and lights between), else the first matrix load in position mode (a change
+// of the projection is checked on its own: projection_jumped). Spirit Tracks' cutscene of Byrne's fight draws a first
+// pass with an identity view before the projection and the camera: taken as the camera, that identity left the real
+// camera blended as an object, its translation in a straight line in the view while it turned round the two fighters,
+// and the 60 fps frames left the camera's path between the game's own frames: the picture shook.
+size_t camera_load(const std::vector<Entry>& e) {
+    const size_t p = projection_load(e);
+    if (p != SIZE_MAX) {
+        uint32_t mode = 0;
+        for (size_t i = p + entry_count(e[p].op); i < e.size(); i += entry_count(e[i].op)) {
+            const uint8_t op = e[i].op;
+            if (op == 0x10) { mode = e[i].param & 3; continue; }
+            if ((op == 0x16 || op == 0x17) && (mode == 1 || mode == 2)) return i;
+            if (op == 0x11 || op == 0x13 || op == 0x29 || op == 0x2A || op == 0x2B || (op >= 0x30 && op <= 0x34)) continue;
+            break;
+        }
+    }
+    uint32_t mode = 0;
+    for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
+        if (e[i].op == 0x10) mode = e[i].param & 3;
+        if ((e[i].op == 0x16 || e[i].op == 0x17) && (mode == 1 || mode == 2)) return i;
     }
     return SIZE_MAX;
 }
@@ -1481,7 +1496,8 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
 }  // namespace
 
 bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
-                  double& v, std::string* why) {
+                  double& v, std::string* why, std::vector<FocusSpot>* spots_out) {
+    if (spots_out) spots_out->clear();
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
     const std::vector<Spot> sa = spots(a, ca), sb = spots(b, cb);
     const auto pairs = chunk_pairs(a, b, ca, cb);
@@ -1500,8 +1516,11 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
         }
     }
     double best = 1e9;
+    size_t chosen = SIZE_MAX;
     for (const auto& [i, j] : pairs) {
         const Spot &x = sa[i], &y = sb[j];
+        if (spots_out && y.seen && y.u >= 0 && y.u <= 1 && y.v >= 0 && y.v <= 1)
+            spots_out->push_back({float(y.u), float(y.v), 0});
         if (!x.placed || !y.placed || !y.seen || !y.solid || y.depth < 1) continue;
         if (y.u < 0.05 || y.u > 0.95 || y.v < 0.08 || y.v > 0.92) continue;
         double moved = 0;
@@ -1516,8 +1535,10 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
                           y.depth, moved, score);
             *why += line;
         }
-        if (score < best) best = score, u = y.u, v = y.v;
+        if (spots_out && !spots_out->empty()) spots_out->back().kind = 1;
+        if (score < best) best = score, u = y.u, v = y.v, chosen = spots_out ? spots_out->size() - 1 : SIZE_MAX;
     }
+    if (spots_out && chosen < spots_out->size()) (*spots_out)[chosen].kind = 2;
     return best < 1e9;
 }
 

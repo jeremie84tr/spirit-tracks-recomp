@@ -83,6 +83,19 @@ ffcc_patch(gpu3d_src GPU3D.cpp "                        MatrixLoad4x4(ProjMatrix
   "                        MatrixLoad4x4(ProjMatrix, (s32*)ExecParams);\n                        if (ffcc_join_screens && ProjMatrix[11] < 0 && ProjMatrix[15] == 0) // st patch: a perspective projection\n                        {\n                            const s32 v = ProjMatrix[9];\n                            const s32 shift = v > 8192 && v < 12288 ? 8192 : v < -8192 && v > -12288 ? -8192 : v > 4096 && v < 6144 ? 4096 : v < -4096 && v > -6144 ? -4096 : v;\n                            if (shift != ffcc_join_last) ffcc_join_other = ffcc_join_last, ffcc_join_last = shift; // (the other half's: the last different one)\n                            if (shift != v || (v == 0 && (ffcc_join_other == 8192 || ffcc_join_other == -8192))) // (one of a split view's halves)\n                            {\n                                ProjMatrix[0] /= 2;\n                                ProjMatrix[5] /= 2;\n                                ProjMatrix[9] = (shift + ffcc_join_other) / 4;\n                                ffcc_join_split++;\n                            }\n                        }\n")
 ffcc_patch(gpu3d_src GPU3D.cpp "bool FfccGxReplaying = false;\n"
   "bool FfccGxReplaying = false;\nextern \"C\" int ffcc_join_screens = 0; // st patch: two-screen 3D, a split view drawn whole (frontend)\nextern \"C\" int ffcc_join_split = 0;   // st patch: projections changed so, counted (frontend: a split view is on)\nstatic s32 ffcc_join_last = 0, ffcc_join_other = 0; // st patch: the two halves' shifts, the gap closed\n")
+# The top screen's picture elements copied to the touch screen (two-screen 3D shown as one view: the title's logo). The
+# code is in ffcc_screen_copy.inc, spliced in before VBlank; SubmitPolygon marks the polygons drawn in screen space.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ffcc_screen_copy.inc)
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/ffcc_screen_copy.inc ffcc_screen_copy_body)
+string(REPLACE "\r\n" "\n" ffcc_screen_copy_body "${ffcc_screen_copy_body}")
+ffcc_patch(gpu3d_src GPU3D.cpp "void GPU3D::VBlank() noexcept\n{\n"
+  "${ffcc_screen_copy_body}void GPU3D::VBlank() noexcept\n{\n")
+ffcc_patch(gpu3d_src GPU3D.cpp "bool FfccGxReplaying = false;\n"
+  "bool FfccGxReplaying = false;\nextern u8 FfccPolyScreen[4096]; // st patch (ffcc_screen_copy.inc)\n")
+ffcc_patch(gpu3d_src GPU3D.cpp "    Polygon* poly = &CurPolygonRAM[NumPolygons++];\n"
+  "    Polygon* poly = &CurPolygonRAM[NumPolygons++];\n    FfccPolyScreen[poly - &PolygonRAM[0]] = ProjMatrix[11] == 0 && ProjMatrix[15] != 0 && ProjMatrix[3] == 0 && ProjMatrix[7] == 0; // st patch\n")
+ffcc_patch(gpu3d_src GPU3D.cpp "                RenderNumPolygons = NumPolygons;\n                RenderFrameIdentical = false;\n"
+  "                RenderNumPolygons = NumPolygons;\n                RenderFrameIdentical = false;\n                FfccScreenCopyScene(*this); // st patch\n")
 ffcc_write_patched(gpu3d_src ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/GPU3D.cpp)
 
 # GPU3D_OpenGL.cpp: with FfccWideExtra set, the 3D texture is (256 + 2 * extra) pixels wide (a widescreen picture; the
@@ -142,7 +155,12 @@ ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "        RenderSceneChunk(0, 192);\n   
 ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "GLRenderer3D::~GLRenderer3D()\n{\n"
   "int FfccTranslucentDepth = 0; // st patch: the depth of field wants the translucent polygons' depth\nstatic GLuint FfccDofDepthTex = 0, FfccDofDepthFB = 0; // st patch: that depth (the renderer's context)\nstatic int FfccDofDepthW = 0, FfccDofDepthH = 0;\nstatic bool FfccDofDepthFresh = false;\n\nGLRenderer3D::~GLRenderer3D()\n{\n    if (FfccDofDepthTex) { glDeleteTextures(1, &FfccDofDepthTex); glDeleteFramebuffers(1, &FfccDofDepthFB); } // st patch\n    FfccDofDepthTex = FfccDofDepthFB = 0, FfccDofDepthW = FfccDofDepthH = 0, FfccDofDepthFresh = false;\n")
 ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "            glDrawArrays(GL_TRIANGLES, 0, 2*3);\n        }\n    }\n}\n"
-  "            glDrawArrays(GL_TRIANGLES, 0, 2*3);\n        }\n    }\n    if (FfccTranslucentDepth) // st patch\n    {\n        if (!FfccDofDepthTex || FfccDofDepthW != ScreenW || FfccDofDepthH != ScreenH)\n        {\n            if (!FfccDofDepthTex) { glGenTextures(1, &FfccDofDepthTex); glGenFramebuffers(1, &FfccDofDepthFB); }\n            glBindTexture(GL_TEXTURE_2D, FfccDofDepthTex);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);\n            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, ScreenW, ScreenH, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);\n            glBindFramebuffer(GL_FRAMEBUFFER, FfccDofDepthFB);\n            glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, FfccDofDepthTex, 0);\n            const GLenum none = GL_NONE;\n            glDrawBuffers(1, &none);\n            glReadBuffer(GL_NONE);\n            FfccDofDepthW = ScreenW, FfccDofDepthH = ScreenH;\n        }\n        glBindFramebuffer(GL_READ_FRAMEBUFFER, MainFramebuffer);\n        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, FfccDofDepthFB);\n        glBlitFramebuffer(0, 0, ScreenW, ScreenH, 0, 0, ScreenW, ScreenH, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);\n        glBindFramebuffer(GL_FRAMEBUFFER, FfccDofDepthFB);\n        UseRenderShader(flags);\n        glUniform1i(RenderModeULoc, RenderMode_Translucent);\n        glBindVertexArray(VertexArrayID);\n        glDisable(GL_BLEND);\n        glDisable(GL_STENCIL_TEST);\n        glDepthMask(GL_TRUE);\n        for (int i = 0; i < NumFinalPolys; i++)\n        {\n            const RendererPolygon* rp = &PolygonList[i];\n            if (!rp->PolyData->Translucent || rp->PolyData->IsShadowMask || rp->PolyData->IsShadow) continue;\n            if (((rp->PolyData->Attr >> 16) & 0x1F) < 8) continue;\n            glDepthFunc((rp->PolyData->Attr & (1<<14)) ? GL_LEQUAL : GL_LESS);\n            RenderSinglePolygon(i);\n        }\n        glEnable(GL_STENCIL_TEST);\n        glEnable(GL_BLEND);\n        glBindFramebuffer(GL_FRAMEBUFFER, MainFramebuffer);\n        FfccDofDepthFresh = true;\n    }\n}\n")
+  "            glDrawArrays(GL_TRIANGLES, 0, 2*3);\n        }\n    }\n    if (FfccTranslucentDepth) // st patch\n    {\n        if (!FfccDofDepthTex || FfccDofDepthW != ScreenW || FfccDofDepthH != ScreenH)\n        {\n            if (!FfccDofDepthTex) { glGenTextures(1, &FfccDofDepthTex); glGenFramebuffers(1, &FfccDofDepthFB); }\n            glBindTexture(GL_TEXTURE_2D, FfccDofDepthTex);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);\n            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);\n            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, ScreenW, ScreenH, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);\n            glBindFramebuffer(GL_FRAMEBUFFER, FfccDofDepthFB);\n            glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, FfccDofDepthTex, 0);\n            const GLenum none = GL_NONE;\n            glDrawBuffers(1, &none);\n            glReadBuffer(GL_NONE);\n            FfccDofDepthW = ScreenW, FfccDofDepthH = ScreenH;\n        }\n        glBindFramebuffer(GL_READ_FRAMEBUFFER, MainFramebuffer);\n        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, FfccDofDepthFB);\n        glBlitFramebuffer(0, 0, ScreenW, ScreenH, 0, 0, ScreenW, ScreenH, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);\n        glBindFramebuffer(GL_FRAMEBUFFER, FfccDofDepthFB);\n        CurShaderID = -1; // (the edge marking and fog passes just used programs of their own: UseRenderShader would skip)\n        UseRenderShader(flags);\n        glUniform1i(RenderModeULoc, RenderMode_Translucent);\n        glBindVertexArray(VertexArrayID);\n        glDisable(GL_BLEND);\n        glDisable(GL_STENCIL_TEST);\n        glDepthMask(GL_TRUE);\n        for (int i = 0; i < NumFinalPolys; i++)\n        {\n            const RendererPolygon* rp = &PolygonList[i];\n            if (!rp->PolyData->Translucent || rp->PolyData->IsShadowMask || rp->PolyData->IsShadow) continue;\n            if (((rp->PolyData->Attr >> 16) & 0x1F) < 8) continue;\n            glDepthFunc((rp->PolyData->Attr & (1<<14)) ? GL_LEQUAL : GL_LESS);\n            RenderSinglePolygon(i);\n        }\n        glEnable(GL_STENCIL_TEST);\n        glEnable(GL_BLEND);\n        glBindFramebuffer(GL_FRAMEBUFFER, MainFramebuffer);\n        FfccDofDepthFresh = true;\n    }\n}\n")
+# (The top screen's picture elements, ffcc_screen_copy.inc: added to the render list while it is drawn.)
+ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical)\n    {\n        return;\n    }\n"
+  "    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical)\n    {\n        return;\n    }\n    struct FfccCopied { melonDS::GPU3D& g; u32 n0; ~FfccCopied() { FfccScreenCopyRestore(g, n0); } } ffcc_copied{GPU3D, FfccScreenCopyAdd(GPU3D)}; // st patch\n")
+ffcc_patch(gpu3d_gl_src GPU3D_OpenGL.cpp "namespace melonDS\n{\n"
+  "namespace melonDS\n{\nu32 FfccScreenCopyAdd(GPU3D& g); // st patch (ffcc_screen_copy.inc)\nvoid FfccScreenCopyRestore(GPU3D& g, u32 n0);\n")
 ffcc_write_patched(gpu3d_gl_src ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/GPU3D_OpenGL.cpp)
 
 # GPU_OpenGL.cpp: with FfccWideExtra set, the final output (both screens' layers) is (256 + 2 * extra) pixels wide: engine
@@ -272,6 +290,11 @@ ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "extern int FfccWideExtra; // ph 
   "extern int FfccWideExtra; // ph patch\nextern void (*FfccPost3DHook)(void*, unsigned, unsigned, int, int, int); // st patch\nextern void* FfccPost3DContext; // st patch\n")
 ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "    glBindSampler(2, 0);\n"
   "    glBindSampler(2, 0);\n    if (FfccPost3DHook) FfccPost3DHook(FfccPost3DContext, Framebuffer, 0, ScreenWidth, ScreenHeight, ScaleFactor); // st patch\n")
+# (The top screen's picture elements, ffcc_screen_copy.inc, as in the OpenGL renderer.)
+ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical)\n    {\n        return;\n    }\n"
+  "    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical)\n    {\n        return;\n    }\n    struct FfccCopied { melonDS::GPU3D& g; u32 n0; ~FfccCopied() { FfccScreenCopyRestore(g, n0); } } ffcc_copied{GPU3D, FfccScreenCopyAdd(GPU3D)}; // st patch\n")
+ffcc_patch(gpu3d_compute_src GPU3D_Compute.cpp "extern int FfccWideExtra; // ph patch\n"
+  "extern int FfccWideExtra; // ph patch\nu32 FfccScreenCopyAdd(GPU3D& g); // st patch (ffcc_screen_copy.inc)\nvoid FfccScreenCopyRestore(GPU3D& g, u32 n0);\n")
 ffcc_write_patched(gpu3d_compute_src ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/GPU3D_Compute.cpp)
 file(READ ${MS}/GPU3D_Compute_shaders.h gpu3d_compute_sh)
 string(REPLACE "\r\n" "\n" gpu3d_compute_sh "${gpu3d_compute_sh}")
@@ -349,6 +372,17 @@ ffcc_patch(shader_2DCompositorFS 2DCompositorFS.glsl "        if (!uEnable3D) la
   "        if (!uEnable3D) layercol[0] = vec4(0);\n    }\n    if (uTextRect.z > uTextRect.x)  // (the pickup text of background 2, moved like the HUD)\n    {\n        vec2 a = uTextHud.xy, o = vec2(uTextHud.z, 0);\n        vec2 lo = a + (uTextRect.xy - a) * uTextHud.w + o, hi = a + (uTextRect.zw - a) * uTextHud.w + o;\n        vec2 p = fTexcoord.xy;\n        if (all(greaterThanEqual(p, lo)) && all(lessThan(p, hi)))\n        {\n            vec2 q = a + (p - o - a) / uTextHud.w;\n            layercol[2] = BG2CalcAndFetch(vec2(q.x, fract(q.y)), clamp(int(q.y), 0, 191));\n        }\n        else if (all(greaterThanEqual(p, uTextRect.xy)) && all(lessThan(p, uTextRect.zw)))\n            layercol[2] = vec4(0);\n    }\n")
 ffcc_patch(shader_2DCompositorFS 2DCompositorFS.glsl "    if (uScanline[line].MosaicSize.z > 0)\n    {\n        CalcSpriteMosaic("
   "    if (uScanline[line].MosaicSize.z > 0 && !outside)\n    {\n        CalcSpriteMosaic(")
+# The picture's alpha tells the screen's own 2D from the rest: 0.5 where the 3D layer, a display capture shown as a
+# background (types 7 and 8) or as sprites (3 and 4, flagged so by 2DSpriteFS.glsl: Spirit Tracks' engine B shows its copy
+# of engine A's picture so) or the backdrop is on top, 1 where another background or a sprite is. With two-screen 3D shown as one view, the frontend lays engine B's 2D on the top screen (the title's
+# logo) over the view (main.cpp). The display capture only asks whether the alpha is above 0.
+ffcc_patch(shader_2DCompositorFS 2DCompositorFS.glsl "    return vec4(vec3(col1.rgb << 2) / 255.0, 1);\n}\n"
+  "    bool ffcc_3d = (mask1 == 0x20) || (mask1 == 1 && uEnable3D && effect != 4) || (mask1 == 4 && uBGConfig[2].Type >= 7) || (mask1 == 8 && uBGConfig[3].Type >= 7) || (mask1 == 0x10 && objflags.r == 3); // st patch\n    return vec4(vec3(col1.rgb << 2) / 255.0, ffcc_3d ? 0.5 : 1.0);\n}\n")
+file(READ ${MS}/OpenGL_shaders/2DSpriteFS.glsl shader_2DSpriteFS)
+string(REPLACE "\r\n" "\n" shader_2DSpriteFS "${shader_2DSpriteFS}")
+ffcc_patch(shader_2DSpriteFS 2DSpriteFS.glsl "            flags.r = 2.0 / 255;\n"
+  "            flags.r = (uOAM[fSpriteIndex].Type >= 3 ? 3.0 : 2.0) / 255; // st patch: 3, a display capture (2DCompositorFS)\n")
+ffcc_write_patched(shader_2DSpriteFS ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/OpenGL_shaders/2DSpriteFS.glsl)
 ffcc_write_patched(shader_2DCompositorFS ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/OpenGL_shaders/2DCompositorFS.glsl)
 file(READ ${MS}/OpenGL_shaders/2DSpriteVS.glsl shader_2DSpriteVS)
 string(REPLACE "\r\n" "\n" shader_2DSpriteVS "${shader_2DSpriteVS}")
@@ -367,6 +401,13 @@ ffcc_patch(shader_FinalPassFS FinalPassFS.glsl "    ivec4 col_main = ivec4(textu
   "    // Engine A's picture fills the (wide) output; engine B's and the display modes' are 256 wide, in the middle.\n    float xs = (fTexcoord.x * (256.0 + 2.0 * uExtra) - uExtra) / 256.0;\n    bool sides = (xs < 0.0) || (xs > 1.0);\n    ivec4 col_main = ivec4(texture(MainInputTexA, fTexcoord.xy, 0) * 255.0) >> 2;\n    ivec4 col_sub = sides ? ivec4(0) : (ivec4(texture(MainInputTexB, vec2(xs, fTexcoord.y), 0) * 255.0) >> 2);\n")
 ffcc_patch(shader_FinalPassFS FinalPassFS.glsl "texture(AuxInputTex, vec3(fTexcoord.xz, uAuxLayer))"
   "(sides ? vec4(0) : texture(AuxInputTex, vec3(xs, fTexcoord.z, uAuxLayer)))")
+# (Both engines' alpha, the 2D compositor's above, goes on to their screens' pictures; engine B's sides are not 2D.)
+ffcc_patch(shader_FinalPassFS FinalPassFS.glsl "    int line = int(fTexcoord.y * 192);\n"
+  "    float alpha_main = uDispModeA == 1 ? texture(MainInputTexA, fTexcoord.xy, 0).a : 1.0; // st patch\n    int line = int(fTexcoord.y * 192);\n")
+ffcc_patch(shader_FinalPassFS FinalPassFS.glsl "vec4(vec3(output_main) / 255.0, 1.0)" "vec4(vec3(output_main) / 255.0, alpha_main)")
+ffcc_patch(shader_FinalPassFS FinalPassFS.glsl "    int line = int(fTexcoord.y * 192);\n"
+  "    float alpha_sub = uDispModeB != 1 ? 1.0 : sides ? 0.5 : texture(MainInputTexB, vec2(xs, fTexcoord.y), 0).a; // st patch\n    int line = int(fTexcoord.y * 192);\n")
+ffcc_patch(shader_FinalPassFS FinalPassFS.glsl "vec4(vec3(output_sub) / 255.0, 1.0)" "vec4(vec3(output_sub) / 255.0, alpha_sub)")
 ffcc_write_patched(shader_FinalPassFS ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/OpenGL_shaders/FinalPassFS.glsl)
 file(READ ${MS}/OpenGL_shaders/CaptureFS.glsl shader_CaptureFS)
 string(REPLACE "\r\n" "\n" shader_CaptureFS "${shader_CaptureFS}")
@@ -414,7 +455,7 @@ set(melonds_shader_headers)
 foreach(sh ${MELONDS_SHADERS})
   set(out ${CMAKE_CURRENT_BINARY_DIR}/melonds_gen/OpenGL_shaders/${sh}.h)
   set(in ${MS}/OpenGL_shaders/${sh}.glsl)
-  if(sh MATCHES "^(2DCompositorVS|2DCompositorFS|2DSpriteVS|FinalPassFS|CaptureFS|3DRenderVS|3DRenderFS)$")
+  if(sh MATCHES "^(2DCompositorVS|2DCompositorFS|2DSpriteVS|2DSpriteFS|FinalPassFS|CaptureFS|3DRenderVS|3DRenderFS)$")
     set(in ${CMAKE_CURRENT_BINARY_DIR}/melonds_patched/OpenGL_shaders/${sh}.glsl)
   endif()
   if(ANDROID OR ST_GLES_SHADERS)

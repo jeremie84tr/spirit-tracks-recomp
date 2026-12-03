@@ -89,6 +89,9 @@ public:
         const Focus& f = focus_[prev_.swap ? 1 : 0];
         u = float(f.su), v = float(f.sv);
     }
+    // Debugging (ST_DOF_DEBUG's views): keep where each object is on the picture, and which were candidates.
+    bool show_spots = false;
+    const std::vector<FocusSpot>& focus_spots() const { return focus_[prev_.swap ? 1 : 0].spots; }
 
 private:
     static void command_hook(void* self, uint8_t op, uint32_t param);
@@ -182,6 +185,7 @@ private:
         int pending = 0;
         int age = 1000;            // scenes since something moved
         std::vector<Entry> last;  // the screen's scene before
+        std::vector<FocusSpot> spots;  // (show_spots: the objects it saw in the last scene, on the picture)
     } focus_[2];                  // each screen's (Scene::swap)
     int focus_split_seen_ = 0;
     bool focus_log_ = false;

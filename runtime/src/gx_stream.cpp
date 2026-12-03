@@ -528,7 +528,10 @@ void Streams::update_focus(const Scene& prev, const Scene& scene) {
     if (joined) hu = 0.5 + (hu - 0.5) * 2, hv = (hv - half) * 2;
     std::string why;
     double u = 0, v = 0;
-    const bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr);
+    const bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr,
+                                                       show_spots ? &f.spots : nullptr);
+    if (joined)
+        for (FocusSpot& s : f.spots) s.u = float(0.5 + (s.u - 0.5) / 2), s.v = float(half + s.v / 2);
     f.last = scene.entries;
     if (found) {
         if (joined) u = 0.5 + (u - 0.5) / 2, v = half + v / 2;

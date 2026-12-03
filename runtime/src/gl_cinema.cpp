@@ -13,7 +13,14 @@ extern int FfccTranslucentDepth;  // (third_party/CMakeLists.txt: the depth give
 
 namespace ntr {
 
+int GlCinema::debug_view() {
+    static const int debug = std::getenv("ST_DOF_DEBUG") ? std::atoi(std::getenv("ST_DOF_DEBUG")) : 0;
+    return debug;
+}
+
 namespace {
+
+constexpr int kMaxSpots = 64;  // (uSpots)
 
 #ifdef __ANDROID__
 constexpr const char* kHeader = "#version 300 es\nprecision highp float;\nprecision highp sampler2D;\n";
@@ -50,8 +57,10 @@ vec4 pack_depth(float v) {
 float focus_here() {
     float focus = 1.0;
     for (int y = -1; y <= 1; y++)
-        for (int x = -1; x <= 1; x++)
-            focus = min(focus, texture(uDepth, uFocusPoint + vec2(float(x) * 0.04, float(y) * 0.05)).r);
+        for (int x = -1; x <= 1; x++) {
+            float d = texture(uDepth, uFocusPoint + vec2(float(x) * 0.04, float(y) * 0.05)).r;
+            if (d > 0.0) focus = min(focus, d);  // (0: a screen element, not the scene)
+        }
     return focus;
 }
 
@@ -59,6 +68,7 @@ float focus_depth() { return unpack_depth(texelFetch(uFocus, ivec2(0, 0), 0)); }
 
 float coc(float d, float focus) {
     if (d >= 0.99999) return 1.0;  // (nothing drawn: the far plane)
+    if (d <= 0.0) return 0.0;      // (the top screen's elements copied over the view: third_party/ffcc_screen_copy.inc)
     return clamp(abs(1.0 - focus / max(d, 1e-6)) * 1.6 - 0.12, 0.0, 1.0);
 }
 
@@ -116,9 +126,24 @@ uniform vec2 uTexel;
 uniform float uRadius;   // the largest blur, in pixels (0: none)
 uniform float uBar;      // each bar's height, as a fraction of the picture
 uniform int uHasDepth;
+uniform vec3 uSpots[64];  // (debug views: the objects the focus looked at: u, v, kind; set_focus_spots)
+uniform int uSpotCount;
 uniform int uDebug;      // (ST_DOF_DEBUG: 1 how out of focus each pixel is, white = most; 2 the depth; 3 the focus;
-                         //  4 the foreground's reach; 5 none; each with the point in focus, red)
+                         //  4 the foreground's reach; 5 none; each with the point in focus, cyan)
 const float golden = 2.39996323;
+
+// ST_DOF_DEBUG=2: the depth as colours, near to far: black, red, orange, yellow, green, blue, violet, pink, white
+// (white: nothing drawn, the far plane). On a log scale, 2^-16 to 1: the game's depths crowd near 0 (characters close
+// by about 0.001, the scenery about 0.15).
+vec3 depth_colour(float d) {
+    if (d >= 0.99999) return vec3(1.0);
+    const vec3 stops[9] = vec3[9](vec3(0.0), vec3(1.0, 0.0, 0.0), vec3(1.0, 0.5, 0.0), vec3(1.0, 1.0, 0.0),
+                                  vec3(0.0, 0.8, 0.0), vec3(0.0, 0.3, 1.0), vec3(0.55, 0.0, 1.0), vec3(1.0, 0.4, 0.75),
+                                  vec3(1.0));
+    float t = clamp((log2(max(d, 1e-9)) + 16.0) / 16.0, 0.0, 1.0) * 8.0;
+    int i = min(int(t), 7);
+    return mix(stops[i], stops[i + 1], t - float(i));
+}
 
 void main() {
     if (uv.y < uBar || uv.y > 1.0 - uBar) {
@@ -138,15 +163,33 @@ void main() {
         for (int x = -1; x <= 1; x++)
             reach = max(reach, texture(uTiles, uv + vec2(x, y) * uTileUv).r);
     if (uDebug != 0) {
-        if (length((uv - uFocusPoint) * vec2(1.0, 0.6)) < 0.008) {  // (the point in focus)
-            color = vec4(1.0, 0.0, 0.0, 1.0);
+        if (length((uv - uFocusPoint) * vec2(1.0, 0.6)) < 0.008) {  // (the point in focus, cyan: not in the depth's colours)
+            color = vec4(0.0, 1.0, 1.0, 1.0);
             return;
+        }
+        // The objects the focus looked at: each a white dot ringed in black; the ones that move (the candidates) a
+        // cyan ring; the one chosen (where the point in focus glides to) a cyan ring round a black one.
+        for (int i = 0; i < uSpotCount; i++) {
+            float r = length((uv - uSpots[i].xy) * vec2(1.0, 0.6));
+            int kind = int(uSpots[i].z + 0.5);
+            if (kind == 0 && r < 0.0045) {
+                color = r < 0.003 ? vec4(1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+            if (kind >= 1 && r < 0.009 && r > (kind == 2 ? 0.004 : 0.006)) {
+                color = kind == 2 && r < 0.006 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0, 1.0, 1.0, 1.0);
+                return;
+            }
         }
         if (uDebug == 5) {
             color = c;
             return;
         }
-        color = uDebug == 1 ? vec4(vec3(own), 1.0) : uDebug == 2 ? vec4(d, fract(d * 16.0), fract(d * 256.0), 1.0)
+        if (uDebug == 2) {
+            color = d <= 0.0 ? c : vec4(depth_colour(d), 1.0);  // (0: the top screen's elements, not the scene)
+            return;
+        }
+        color = uDebug == 1 ? vec4(vec3(own), 1.0)
               : uDebug == 3 ? vec4(vec3(focus), 1.0) : vec4(reach, own, 0.0, 1.0);
         return;
     }
@@ -415,8 +458,16 @@ void GlCinema::post(unsigned color, unsigned depth, int w, int h, int scale) {
         glUniform1f(glGetUniformLocation(program_, "uBar"), std::max(0.0f, (1.0f - aspect / target) / 2) * ease);
         glUniform1f(glGetUniformLocation(program_, "uRadius"), radius);
         glUniform1i(glGetUniformLocation(program_, "uHasDepth"), depth ? 1 : 0);
-        static const int debug = std::getenv("ST_DOF_DEBUG") ? std::atoi(std::getenv("ST_DOF_DEBUG")) : 0;
+        const int debug = debug_view();
         glUniform1i(glGetUniformLocation(program_, "uDebug"), debug);
+        if (debug) {
+            float pts[kMaxSpots * 3] = {};
+            const int n = int(std::min<size_t>(spots_.size(), kMaxSpots));
+            for (int i = 0; i < n; i++)
+                for (int k = 0; k < 3; k++) pts[i * 3 + k] = spots_[size_t(i)][size_t(k)];
+            glUniform3fv(glGetUniformLocation(program_, "uSpots"), kMaxSpots, pts);
+            glUniform1i(glGetUniformLocation(program_, "uSpotCount"), n);
+        }
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 

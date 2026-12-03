@@ -3,7 +3,10 @@
 // (OpenGL renderer: it needs the depth buffer). Run from the 3D renderers' end (FfccPost3DHook, third_party/CMakeLists.txt).
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace ntr {
 
@@ -33,6 +36,10 @@ public:
     // Where the depth of field focuses, in the picture's 0-1 (y down): its middle a little low by default.
     // The depth in focus eases towards the one there (a focus pull, about a quarter of a second).
     void set_focus_point(float x, float y) { focus_x_ = x, focus_y_ = y; }
+    // ST_DOF_DEBUG: the debug views (1-5) instead of the picture; and the objects the focus considered, drawn on them.
+    static int debug_view();
+    // (Each u, v on the picture and its kind: 0 an object it saw, 1 a candidate, 2 the one chosen.)
+    void set_focus_spots(std::vector<std::array<float, 3>> s) { spots_ = std::move(s); }
 
 private:
     void release();
@@ -46,6 +53,7 @@ private:
     bool focus_fresh_ = true;  // no depth in focus from the frame before: take the one there
     int w_ = 0, h_ = 0, tile_w_ = 0, tile_h_ = 0;
     float focus_x_ = 0.5f, focus_y_ = 0.55f;
+    std::vector<std::array<float, 3>> spots_;
     bool failed_ = false;
 };
 

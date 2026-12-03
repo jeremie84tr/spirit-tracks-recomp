@@ -151,9 +151,14 @@ std::vector<size_t> entry_map(const std::vector<Entry>& a, const std::vector<Ent
 // worst at it. `this_out` gets where this blend drew each draw of `b`, for the next call.
 // The depth of field's focus in `b`: the solid object that moved in the world since `a` (the camera's own moves taken
 // out) nearest the middle of the picture, keeping to the one near (held_u, held_v) if it still moves. As u, v on the
-// picture (0-1, y down). False when nothing moves. `why`: each candidate, for a log.
+// picture (0-1, y down). False when nothing moves. `why`: each candidate, for a log. `spots`: where each object of
+// `b` is on the picture (FocusSpot, for ST_DOF_DEBUG's depth view).
+struct FocusSpot {
+    float u = 0, v = 0;
+    int kind = 0;  // 0 an object it sees, 1 one that moves (a candidate), 2 the one chosen
+};
 bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
-                  double& v, std::string* why = nullptr);
+                  double& v, std::string* why = nullptr, std::vector<FocusSpot>* spots = nullptr);
 
 std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
                         double t, const std::vector<char>& why, double threshold,

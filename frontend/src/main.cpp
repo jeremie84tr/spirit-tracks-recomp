@@ -1222,6 +1222,13 @@ private:
             // whole view, but each with its screen's 2D: the title's logo on the top one's, "Touch the screen" on the
             // bottom one's; shown in turn they flickered.)
             gl_->screen(frame, 1, v.bottom, view.smooth, extra > 0, layer_held(1));
+            // (One view: engine B's 2D on the top screen, the title's logo, over the view's top half, where the top
+            // screen's part of it is: half as wide and high, in the middle. Engine B shows it there while engine A is on
+            // the touch screen, over a copy of engine A's last picture, left out.)
+            if (one_view) {
+                const st::Rect top_half{v.bottom.x + v.bottom.w / 4, v.bottom.y, v.bottom.w / 2, v.bottom.h / 2};
+                gl_->screen_2d_b(0, top_half, view.smooth);
+            }
             const bool hud_bot = extra > 0 && frame.wide_layer == 1;
             gl_->draw_hd_text(1, v.bottom, layer_wide(1) ? extra : 0, hud_bot ? frame_hud.data() : nullptr,
                               hud_bot ? frame_hud_count : 0);
