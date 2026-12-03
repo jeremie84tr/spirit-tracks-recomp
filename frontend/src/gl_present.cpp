@@ -35,7 +35,8 @@ void main() {
 }
 )";
 
-// uMode 0: a DS screen (a layer of the screens' array texture); 1: a filled box; 2: text (the font's coverage).
+// uMode 0: a DS screen (a layer of the screens' array texture); 1: a filled box; 2: text (the font's coverage); 3: a DS
+// screen's 2D alone (the GPU renderer's alpha: 0.5 where its 3D or backdrop shows, third_party/CMakeLists.txt).
 // uSwap: the texture holds the software renderer's BGRA bytes uploaded as RGBA (ES has no GL_BGRA uploads).
 const char* kFragment = R"(
 in vec2 vUV;
@@ -50,6 +51,10 @@ void main() {
     if (uMode == 0) {
         vec3 c = texture(uTex, vec3(vUV, uLayer)).rgb;
         oColor = vec4(uSwap == 1 ? c.bgr : c, 1.0);
+    }
+    else if (uMode == 3) {
+        vec4 c = texture(uTex, vec3(vUV, uLayer));
+        oColor = vec4(c.rgb, step(0.75, c.a));
     }
     else if (uMode == 1) oColor = uColor;
     else oColor = vec4(uColor.rgb, uColor.a * texture(uFont, vUV).r);
@@ -193,8 +198,11 @@ void GlPresenter::shutdown() {
     if (held_fbo_) glDeleteFramebuffers(1, &held_fbo_);
     for (unsigned& t : held_tex_)
         if (t) glDeleteTextures(1, &t), t = 0;
+    for (unsigned& t : held_b_tex_)
+        if (t) glDeleteTextures(1, &t), t = 0;
     held_fbo_ = 0;
     held_w_ = held_h_ = 0;
+    held_b_w_[0] = held_b_w_[1] = held_b_h_[0] = held_b_h_[1] = 0;
     glDeleteTextures(1, &soft_tex_);
     glDeleteTextures(1, &thumb_tex_);
     glDeleteTextures(1, &font_tex_);
@@ -270,8 +278,34 @@ void GlPresenter::hold_wide(const ntr::Frame& frame) {
     const GLenum attachment = GL_COLOR_ATTACHMENT0;
     glDrawBuffers(1, &attachment);
     glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    // (And engine B's picture, on the other screen, for screen_2d_b().)
+    const int other = 1 - frame.wide_layer;
+    if (!held_b_tex_[other] || w != held_b_w_[other] || h != held_b_h_[other]) {
+        if (!held_b_tex_[other]) glGenTextures(1, &held_b_tex_[other]);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, held_b_tex_[other]);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, w, h, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        held_b_w_[other] = w, held_b_h_[other] = h;
+    }
+    glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, frame.gl_texture, 0, other);
+    glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, held_b_tex_[other], 0, 0);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+}
+
+void GlPresenter::screen_2d_b(int layer, const Rect& where, bool smooth) {
+    if (layer < 0 || layer > 1 || !held_b_tex_[layer]) return;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, held_b_tex_[layer]);
+    const int f = smooth ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, f);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, f);
+    glUniform1i(u_mode_, 3);
+    glUniform1f(u_layer_, 0.0f);
+    glUniform1i(u_swap_, 0);
+    quad(where, 0, 0, 1, 1);
 }
 
 void GlPresenter::screen(const ntr::Frame& frame, int layer, const Rect& where, bool smooth, bool wide, bool held) {
@@ -708,6 +742,8 @@ bool GlPresenter::recover(std::string& error) {
     program_ = vao_ = vbo_ = soft_tex_ = font_tex_ = hd_font_tex_ = read_fbo_ = thumb_tex_ = 0;
     held_tex_[0] = held_tex_[1] = held_fbo_ = 0;
     held_w_ = held_h_ = 0;
+    held_b_tex_[0] = held_b_tex_[1] = 0;
+    held_b_w_[0] = held_b_w_[1] = held_b_h_[0] = held_b_h_[1] = 0;
     hd_atlas_px_ = 0.0f;
     hd_glyphs_.clear();
     checked_frame_texture_ = 0;

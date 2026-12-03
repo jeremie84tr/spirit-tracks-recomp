@@ -4,7 +4,9 @@
 // scene, and that polygon list is rendered instead; the next frame (which would repeat the scene) shows the real one.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -79,16 +81,49 @@ public:
     // platform to behind the train), the view goes from the old shot to the game's camera over kCutFrames frames,
     // turning about the points each looks at, instead of cutting. Not across a fade to somewhere else.
     bool smooth_cuts = false;
+    // In cutscenes (the game's HUD gone: runtime.cpp), a cut is kept unless nearly everything is still in its place:
+    // between two shots the game moves its characters where the next shot wants them, and a camera gliding while
+    // they jump looked wrong. Elsewhere a few objects in place are enough (the train leaving a station).
+    bool cutscene = false;
+    static constexpr double kCutSamePlace = 0.15, kCutSamePlaceCutscene = 0.9;
     static constexpr int kCutFrames = 42;  // 0.7 s
 
     // The depth of field's focus: on each new scene, the object that moves nearest the middle of the picture
-    // (moving_focus), held a second and a half after it stops; else the middle, a little low. On the picture, 0-1, y
-    // down, gliding from one to the next. For the screen of the latest scene (with 3D on both, each has its own).
+    // (moving_focus), held a second and a half after it stops; else the still object nearest the middle, else the
+    // middle, a little low. On the picture, 0-1, y down. The point is on the target, following it as it is; from one
+    // target to the next it goes in a straight line (kFocusTransition scenes, eased), and the depth in focus with it,
+    // from the one it had to the new target's (`mix`, 0 to 1; `transition` counts them, a new one: a new start).
+    // For the screen of the latest scene (with 3D on both, each has its own).
     bool find_focus = false;
-    void focus_point(float& u, float& v) const {
+    void focus_point(float& u, float& v, float& target_u, float& target_v, float& mix, int& transition) const {
         const Focus& f = focus_[prev_.swap ? 1 : 0];
-        u = float(f.su), v = float(f.sv);
+        u = float(f.su), v = float(f.sv), target_u = float(f.tu), target_v = float(f.tv);
+        mix = float(focus_ease(f.trans)), transition = f.transition;
     }
+    // The pace of a change of target, 0 to 1 over 0 to 1: a cubic Bezier from (0, 0) to (1, 1) with its handles at
+    // (kEaseOut, 0) and (1 - kEaseOut, 1), as CSS's cubic-bezier: it starts still, speeds up, slows down to a stop.
+    static constexpr double kEaseOut = 0.6;
+    static double focus_ease(double x) {
+        if (x <= 0) return 0;
+        if (x >= 1) return 1;
+        const double x1 = kEaseOut, x2 = 1 - kEaseOut;
+        const auto bez = [](double t, double a, double b) { return 3 * a * t * (1 - t) * (1 - t) + 3 * b * t * t * (1 - t) + t * t * t; };
+        double t = x;  // (the curve's parameter at x: Newton's method, then halving if it strays)
+        for (int i = 0; i < 8; i++) {
+            const double dx = 3 * x1 * (1 - t) * (1 - t) + 6 * (x2 - x1) * t * (1 - t) + 3 * (1 - x2) * t * t;
+            if (dx < 1e-6) break;
+            t = std::clamp(t - (bez(t, x1, x2) - x) / dx, 0.0, 1.0);
+        }
+        double lo = 0, hi = 1;
+        for (int i = 0; i < 30 && std::abs(bez(t, x1, x2) - x) > 1e-7; i++) {
+            (bez(t, x1, x2) < x ? lo : hi) = t;
+            t = (lo + hi) / 2;
+        }
+        return bez(t, 0, 1);
+    }
+    // Debugging (ST_DOF_DEBUG's views): keep where each object is on the picture, and which were candidates.
+    bool show_spots = false;
+    const std::vector<FocusSpot>& focus_spots() const { return focus_[prev_.swap ? 1 : 0].spots; }
 
 private:
     static void command_hook(void* self, uint8_t op, uint32_t param);
@@ -171,18 +206,31 @@ private:
     } cut_;
     void update_focus(const Scene& prev, const Scene& scene);
     static constexpr int kFocusHold = 45;  // scenes
-    // The point glides towards what it follows (kFocusGlide of the way each scene), and a new object away from it is
-    // followed only once found kFocusConfirm scenes in a row: a detection off for a scene does not move the focus.
-    static constexpr double kFocusGlide = 0.15, kFocusFar = 0.12;
+    // A new object away from what it follows (kFocusFar) is followed only once found kFocusConfirm scenes in a row: a
+    // detection off for a scene does not move the focus.
+    static constexpr double kFocusFar = 0.12;
+    static constexpr int kFocusTransition = 18;  // scenes (about 0.6 s)
     static constexpr int kFocusConfirm = 4;
     struct Focus {
         double u = 0.5, v = 0.55;    // what it follows
-        double su = 0.5, sv = 0.55;  // the point shown, gliding to it (or to the middle)
+        double su = 0.5, sv = 0.55;  // the point shown: on the target, or on its way to it
+        double tu = 0.5, tv = 0.55;  // the target: what it follows, the still object or the middle
+        double fu = 0.5, fv = 0.55;  // where the point was when the target changed
+        double trans = 1;            // how far from there to the target (1: on it)
+        int transition = 0;          // (counts the changes of target)
         double pu = 0, pv = 0;       // a new object away from it, found `pending` scenes in a row
         int pending = 0;
         int age = 1000;            // scenes since something moved
         std::vector<Entry> last;  // the screen's scene before
+        std::vector<FocusSpot> spots;  // (show_spots: the objects it saw in the last scene, on the picture)
     } focus_[2];                  // each screen's (Scene::swap)
+    // (A joined view: each screen's scene finds its own object; the better of the two latest is followed, else the
+    // two screens' alternate and neither is ever confirmed. On the joined picture.)
+    struct Pick {
+        bool on = false;
+        double u = 0, v = 0, score = 0;
+    } focus_pick_[2];
+    FocusPick focus_still_[2];  // (each screen's still object, the same way)
     int focus_split_seen_ = 0;
     bool focus_log_ = false;
     double between_x_ = 0;  // (render_between: x of the frame being drawn)

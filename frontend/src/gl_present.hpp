@@ -38,8 +38,12 @@ public:
     // Layer 0 top, 1 bottom. `wide`: a widescreen picture's wide screen is shown whole (else its middle 256 pixels).
     // `held`: that screen's picture kept by hold_wide() instead (whole), not this frame's.
     void screen(const ntr::Frame& frame, int layer, const Rect& where, bool smooth, bool wide = false, bool held = false);
+    // Two-screen 3D: engine B's last picture on screen `layer` (kept by hold_wide()), its own 2D only (not the copy of
+    // engine A's picture it shows, nor the sides), laid over what is drawn there.
+    void screen_2d_b(int layer, const Rect& where, bool smooth);
     // Widescreen, the GPU renderer: keeps a copy of this frame's wide screen (layer frame.wide_layer, engine A's
-    // picture), for screen(..., held) on later frames. Call before begin().
+    // picture), for screen(..., held) on later frames, and the other screen's (engine B's) for screen_2d_b(). Call
+    // before begin().
     void hold_wide(const ntr::Frame& frame);
     // Optional HD vector text overlay for layer (0 top, 1 bottom), aligned to `where` (and any widescreen HUD moves).
     void draw_hd_text(int layer, const Rect& where, int wide_extra, const HudMove* hud = nullptr, int hud_count = 0);
@@ -81,6 +85,8 @@ private:
     // a second layer), and a framebuffer to copy with
     unsigned held_tex_[2] = {0, 0}, held_fbo_ = 0;
     int held_w_ = 0, held_h_ = 0;
+    unsigned held_b_tex_[2] = {0, 0};  // (the same, engine B's last picture on each screen: screen_2d_b())
+    int held_b_w_[2] = {0, 0}, held_b_h_[2] = {0, 0};
     float hd_atlas_px_ = 0.0f;
     int hd_pen_x_ = 1, hd_pen_y_ = 1, hd_row_h_ = 0;
     std::unordered_map<uint16_t, HdAtlasGlyph> hd_glyphs_;

@@ -705,9 +705,14 @@ public:
         const bool pointer_on = mode == 1 || (mode == 0 && s_.pad_connected.load());
         // The train (st_train.hpp), with the Train controls setting on "Gamepad": the face buttons are ours there - B /
         // Y the gear lever a notch up / down, A the whistle (held: st_train_update) - and Button actions' pointer
-        // stays away; on "Pointer", the pointer as on the game's other screens. (Read from the player's buttons, before
-        // Layout takes the face buttons from the game; a scripted run's too.)
-        const bool train_pad = s_.train_pad.load() && st::train::active.load();
+        // stays away; on "Pointer", the pointer as on the game's other screens. Only while the train's touch screen
+        // controls run (train_controls_live): a text box (a passenger, Zelda, a sign) or the Game Over screen stops them,
+        // and the pointer comes back to answer it. (Read from the player's buttons, before Layout takes the face buttons
+        // from the game; a scripted run's too.)
+        const bool train_pad = s_.train_pad.load() && st::train::active.load() && train_controls_live();
+        if (train_pad != train_pad_last_ && st::pad_debug())
+            std::fprintf(stderr, "pad: train controls %s (frame %llu)\n", train_pad ? "on" : "off", (unsigned long long)f);
+        train_pad_last_ = train_pad;
         st::train::gamepad = s_.train_pad.load();
         if (train_pad) {
             if (const int step = ((pressed & ntr::KeyB) ? 1 : 0) - ((pressed & ntr::KeyY) ? 1 : 0)) st::train::gear += step;
@@ -962,16 +967,22 @@ private:
     //   iron (steel)             gunmetal corners, rivets, red   bone  ivory cross hairs, a red dot
     //   euro                     cream diamond on maroon, gold   fest  green corners, red tips, a yellow dot
     //   cute (sweets)            a pink ring, a caramel dot      gold  bright gold corners doubled
+    // Always shown while the cannon can fire: on its target when it has one, else (fainter) on the middle of the
+    // picture, where it aims - a target is taken only within st::train::kAimRadius of it.
     void draw_sight(const st::Rect& bottom, int extra) {
-        if (!s_.train_pad.load() || !cannon_ready() || !st::train::target_on.load()) return;
-        const int tx = st::train::target_x.load(), ty = st::train::target_y.load();
-        if (tx < -extra || tx >= 256 + extra) return;
+        if (!s_.train_pad.load() || !cannon_ready()) return;
         const float sx = bottom.w / (256.0f + 2.0f * float(extra)), sy = bottom.h / 192.0f;
+        const bool locked = st::train::target_on.load();
+        const int tx = locked ? st::train::target_x.load() : 128, ty = locked ? st::train::target_y.load() : 96;
+        if (tx < -extra || tx >= 256 + extra) return;
         const float cx = bottom.x + (float(tx) + float(extra)) * sx;
         const float cy = bottom.y + float(ty) * sy;
         const float u = std::max(1.0f, sy);  // one DS pixel
         constexpr uint32_t kEdge = 0xC0000000u;
-        auto box = [&](float x, float y, float w, float h, uint32_t argb) { gl_->fill({x, y, w, h}, argb); };
+        auto box = [&](float x, float y, float w, float h, uint32_t argb) {
+            if (!locked) argb = ((argb >> 24) * 3 / 5) << 24 | (argb & 0xFFFFFFu);  // (no target: fainter)
+            gl_->fill({x, y, w, h}, argb);
+        };
         // (a square of side 2t at offset dx, dy from the middle)
         auto dot = [&](float dx, float dy, float t, uint32_t argb) { box(cx + dx - t, cy + dy - t, 2 * t, 2 * t, argb); };
         // Four corners: r from the middle, arms `len` long, `t` thick.
@@ -1211,6 +1222,13 @@ private:
             // whole view, but each with its screen's 2D: the title's logo on the top one's, "Touch the screen" on the
             // bottom one's; shown in turn they flickered.)
             gl_->screen(frame, 1, v.bottom, view.smooth, extra > 0, layer_held(1));
+            // (One view: engine B's 2D on the top screen, the title's logo, over the view's top half, where the top
+            // screen's part of it is: half as wide and high, in the middle. Engine B shows it there while engine A is on
+            // the touch screen, over a copy of engine A's last picture, left out.)
+            if (one_view) {
+                const st::Rect top_half{v.bottom.x + v.bottom.w / 4, v.bottom.y, v.bottom.w / 2, v.bottom.h / 2};
+                gl_->screen_2d_b(0, top_half, view.smooth);
+            }
             const bool hud_bot = extra > 0 && frame.wide_layer == 1;
             gl_->draw_hd_text(1, v.bottom, layer_wide(1) ? extra : 0, hud_bot ? frame_hud.data() : nullptr,
                               hud_bot ? frame_hud_count : 0);
@@ -1526,6 +1544,14 @@ private:
     bool steer_armed_ = true;  // the left stick was back near the middle since the last rail switch (train_sticks)
     uint64_t drawn_frame_ = 0;  // the emulated frame draw() last showed
 
+    // The train's touch screen controls ran in the last frames (st_train.hpp, controls_frame): not while a text box or
+    // the game over screen holds the touch screen. (Their updates may come every second frame.)
+    static bool train_controls_live() {
+        const uint64_t at = st::train::controls_frame.load();
+        return at != 0 && st::pad_frame() <= at + 3;
+    }
+    bool train_pad_last_ = false;
+
     // The train's cannon can fire now: the game asked for a tap to fire at in the last frames (st_train_cannon).
     static bool cannon_ready() {
         const uint64_t at = st::train::cannon_frame.load();
@@ -1540,7 +1566,7 @@ private:
         if (std::abs(steer) < 300) steer_armed_ = true;
         const bool slide = steer_armed_ && std::abs(steer) > 600;
         if (slide) steer_armed_ = false;
-        const bool on = !touching && st::train::active.load() && st::train::gamepad.load();
+        const bool on = !touching && st::train::active.load() && st::train::gamepad.load() && train_controls_live();
         if (on && slide) st::train::rail_switch = steer > 0 ? 1 : -1;
         const bool look = on && std::hypot(double(look_x), double(look_y)) >= 250.0;  // (a dead zone of 0.25)
         st::train::view_x = look ? look_x : 0;
@@ -2164,6 +2190,8 @@ int main(int argc, char** argv) {
 
     Settings settings = testing ? Settings{} : load_settings(settings_path);
     if (testing) settings.language = kLangEn;  // scripted tests stay deterministic unless --language overrides it
+    // (debugging: ST_PAD_MODE=1 tests Button actions' pointer as with a controller connected, 2 as touch alone)
+    if (const char* e = std::getenv("ST_PAD_MODE"); e && *e) settings.pad_mode = std::clamp(std::atoi(e), 0, 2);
     if (fullscreen_arg) settings.fullscreen = true;
     if (wide_arg) settings.wide = true;
     if (wide21_arg) settings.wide_mode = 2;

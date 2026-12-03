@@ -151,9 +151,23 @@ std::vector<size_t> entry_map(const std::vector<Entry>& a, const std::vector<Ent
 // worst at it. `this_out` gets where this blend drew each draw of `b`, for the next call.
 // The depth of field's focus in `b`: the solid object that moved in the world since `a` (the camera's own moves taken
 // out) nearest the middle of the picture, keeping to the one near (held_u, held_v) if it still moves. As u, v on the
-// picture (0-1, y down). False when nothing moves. `why`: each candidate, for a log.
+// picture (0-1, y down). False when nothing moves. `why`: each candidate, for a log. `spots`: where each object of
+// `b` is on the picture (FocusSpot, for ST_DOF_DEBUG's depth view).
+struct FocusSpot {
+    float u = 0, v = 0;
+    int kind = 0;  // 0 an object it sees, 1 one that moves (a candidate), 2 the one chosen
+};
+// `still`: when nothing moves, the solid object nearest the middle (and near the held point), still or not: what a
+// shot that stands still is of (the title's train and Link), not the bare middle of the picture (the sky).
+struct FocusPick {
+    bool on = false;
+    double u = 0, v = 0, score = 0;
+};
+// (`mid_u`, `mid_v`: the middle of the picture shown, in `b`'s 0-1, for a screen's half of a joined view; `score`:
+// the one chosen's, lower is better, to weigh it against the other screen's.)
 bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
-                  double& v, std::string* why = nullptr);
+                  double& v, std::string* why = nullptr, std::vector<FocusSpot>* spots = nullptr, double mid_u = 0.5,
+                  double mid_v = 0.5, double* score = nullptr, FocusPick* still = nullptr);
 
 std::string trace_blend(const std::vector<Entry>& a, const std::vector<Entry>& b, const std::vector<Entry>& out,
                         double t, const std::vector<char>& why, double threshold,

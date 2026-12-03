@@ -170,6 +170,13 @@ scene, this blend, the next scene), how much its step changes, in screen pixels,
   the world (the camera taken out), within half a unit, nearest first; the rest by order as before. The trees are
   found again in whatever slot. Village walk, world draws whose step changed by more than 1 pixel: 1.9% -> 0.16%,
   the largest change 220 -> 2.2 pixels; Hyrule Castle 184 -> 3.1.
+- A row of statues (2026-12-03, walking right past them): only the first statue of the row loads the camera, the
+  others pop it (11 entries fewer). When the first went off screen, the next took its size, so it was not found by
+  place (sizes differ), and by order it paired with the one gone, turned another way: its translation snapped, its
+  turn was blended, and it spun for a frame (32 draws 100 pixels off at VBlank 81 of the trace). The pairing by order
+  now leaves out two chunks known to be different objects: drawn the same (vertices, attributes, textures; the
+  matrices aside), apart, and one of them where another chunk drawn the same is in the other scene
+  (`test_row_of_statues`). The statue, standing still, is drawn as it is.
 - The camera turns about what it looks at: the view depth of what is drawn in the middle of the picture (the train,
   Link) gives the point straight ahead; that point goes in a straight line between where the two cameras look and
   stays straight ahead. A camera following a moving train has no world point that stands still in the view, so the

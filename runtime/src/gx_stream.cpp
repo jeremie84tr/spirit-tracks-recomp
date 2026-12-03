@@ -524,17 +524,44 @@ void Streams::update_focus(const Scene& prev, const Scene& scene) {
     Focus& f = focus_[scene.swap ? 1 : 0];
     f.age = std::min(f.age + 1, 1000);
     const double half = scene.swap ? 0.5 : 0.0;
-    double hu = f.age <= kFocusHold ? f.u : 0.5, hv = f.age <= kFocusHold ? f.v : 0.55;  // (what it follows)
+    // (What it follows; nothing for a while: where the point is, so that a still object it went to is kept.)
+    double hu = f.age <= kFocusHold ? f.u : f.su, hv = f.age <= kFocusHold ? f.v : f.sv;
     if (joined) hu = 0.5 + (hu - 0.5) * 2, hv = (hv - half) * 2;
     std::string why;
     double u = 0, v = 0;
-    const bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr);
+    double score = 0;
+    FocusPick still;
+    bool found = !f.last.empty() && moving_focus(f.last, scene.entries, hu, hv, u, v, focus_log_ ? &why : nullptr,
+                                                 show_spots ? &f.spots : nullptr, 0.5, joined ? (0.5 - half) * 2 : 0.5,
+                                                 &score, &still);
+    if (found && joined) u = 0.5 + (u - 0.5) / 2, v = half + v / 2;
+    if (still.on && joined) still.u = 0.5 + (still.u - 0.5) / 2, still.v = half + still.v / 2;
+    if (joined) {
+        FocusPick& mine = focus_still_[scene.swap ? 1 : 0];
+        const FocusPick& other = focus_still_[scene.swap ? 0 : 1];
+        mine = still;
+        if (other.on && (!still.on || other.score < still.score)) still = other;
+    } else {
+        focus_still_[0].on = focus_still_[1].on = false;
+    }
+    if (joined) {
+        Pick& mine = focus_pick_[scene.swap ? 1 : 0];
+        const Pick& other = focus_pick_[scene.swap ? 0 : 1];
+        mine = {found, u, v, score};
+        if (other.on && (!found || other.score < score)) found = true, u = other.u, v = other.v;
+    } else {
+        focus_pick_[0].on = focus_pick_[1].on = false;
+    }
+    if (joined)
+        for (FocusSpot& s : f.spots) s.u = float(0.5 + (s.u - 0.5) / 2), s.v = float(half + s.v / 2);
     f.last = scene.entries;
     if (found) {
-        if (joined) u = 0.5 + (u - 0.5) / 2, v = half + v / 2;
         const auto apart = [](double x0, double y0, double x1, double y1) { return std::hypot((x0 - x1) * 1.5, y0 - y1); };
-        if (f.age > kFocusHold || apart(u, v, f.u, f.v) < kFocusFar) {
-            f.u = u, f.v = v, f.age = 0, f.pending = 0;  // (the same object, or nothing followed)
+        // (Nothing followed: compared with where the point is. Something new away from it is confirmed first either
+        // way: an object seen to move for one scene, at the edge of moving, does not take the focus.)
+        const double ru = f.age > kFocusHold ? f.su : f.u, rv = f.age > kFocusHold ? f.sv : f.v;
+        if (apart(u, v, ru, rv) < kFocusFar) {
+            f.u = u, f.v = v, f.age = 0, f.pending = 0;  // (the same object)
         } else {
             f.pending = f.pending > 0 && apart(u, v, f.pu, f.pv) < kFocusFar ? f.pending + 1 : 1;
             f.pu = u, f.pv = v;
@@ -544,8 +571,15 @@ void Streams::update_focus(const Scene& prev, const Scene& scene) {
         f.pending = 0;
     }
     const bool held = f.age <= kFocusHold;
-    f.su += ((held ? f.u : 0.5) - f.su) * kFocusGlide;
-    f.sv += ((held ? f.v : 0.55) - f.sv) * kFocusGlide;
+    // (Nothing moved for a while: the still object nearest the middle, else the middle.)
+    const double tu = held ? f.u : still.on ? still.u : 0.5, tv = held ? f.v : still.on ? still.v : 0.55;
+    // On the target as it moves; another target (away from this one): in a line from where the point is.
+    if (std::hypot((tu - f.tu) * 1.5, tv - f.tv) >= kFocusFar) f.fu = f.su, f.fv = f.sv, f.trans = 0, ++f.transition;
+    f.tu = tu, f.tv = tv;
+    f.trans = std::min(1.0, f.trans + 1.0 / kFocusTransition);
+    const double ease = focus_ease(f.trans);
+    f.su = f.fu + (tu - f.fu) * ease;
+    f.sv = f.fv + (tv - f.fv) * ease;
     if (joined) {  // (one view: both screens' scenes follow the same point)
         Focus& o = focus_[scene.swap ? 0 : 1];
         std::vector<Entry> keep = std::move(o.last);
@@ -567,7 +601,7 @@ void Streams::check_cut(const Scene& prev, const Scene& scene) {
     double from_depth = middle_depth_of(prev.entries), to_depth = middle_depth_of(scene.entries);
     if (std::isnan(from_depth)) from_depth = -12;
     if (std::isnan(to_depth)) to_depth = from_depth;
-    if (place < 0.15 || !cams) {
+    if (place < (cutscene ? kCutSamePlaceCutscene : kCutSamePlace) || !cams) {
         if (tracing())
             std::fprintf(trace_, "vb %llu: camera cut, not smoothed (%.0f%% of the objects in the same place)\n",
                          (unsigned long long)vblanks_, place * 100);

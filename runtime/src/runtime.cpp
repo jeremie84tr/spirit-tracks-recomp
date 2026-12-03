@@ -405,10 +405,18 @@ void RuntimeImpl::end_frame() {
         frame.hud_absent = melonDS::FfccHudSeen;
         // (Bars and blur coming in or going out: the 3D is drawn again with them even if the scene did not change.)
         if (cinema_ && gx_ && gx_->find_focus) {
-            float u = 0, v = 0;
-            gx_->focus_point(u, v);
-            cinema_->set_focus_point(u, v);
+            float u = 0, v = 0, tu = 0, tv = 0, mix = 1;
+            int transition = 0;
+            gx_->focus_point(u, v, tu, tv, mix, transition);
+            cinema_->set_focus_point(u, v, tu, tv, mix, transition);
+            if (cinema_->debug_view()) {
+                gx_->show_spots = true;
+                std::vector<std::array<float, 3>> s;
+                for (const gx::FocusSpot& p : gx_->focus_spots()) s.push_back({p.u, p.v, float(p.kind)});
+                cinema_->set_focus_spots(std::move(s));
+            }
         }
+        if (gx_) gx_->cutscene = melonDS::FfccHudSeen > 20;
         if (cinema_ && cinema_->frame(melonDS::FfccHudSeen > 20)) n.GPU.GPU3D.RenderFrameIdentical = false;
         if (melonDS::FfccHudEdges) {
             frame.hud_moves = std::clamp(melonDS::FfccHudMovedCount, 0, 32);

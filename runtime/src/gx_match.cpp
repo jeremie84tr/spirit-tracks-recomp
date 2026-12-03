@@ -144,23 +144,38 @@ bool jumped(const std::vector<Entry>& a, size_t ia, const std::vector<Entry>& b,
     return false;
 }
 
-// The camera: the first matrix load in position mode (a change of the projection is checked on its own:
-// projection_jumped).
-size_t camera_load(const std::vector<Entry>& e) {
-    uint32_t mode = 0;
-    for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
-        if (e[i].op == 0x10) mode = e[i].param & 3;
-        if ((e[i].op == 0x16 || e[i].op == 0x17) && (mode == 1 || mode == 2)) return i;
-    }
-    return SIZE_MAX;
-}
-
 // The projection: the first matrix load in projection mode.
 size_t projection_load(const std::vector<Entry>& e) {
     uint32_t mode = 0;
     for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
         if (e[i].op == 0x10) mode = e[i].param & 3;
         if ((e[i].op == 0x16 || e[i].op == 0x17) && mode == 0) return i;
+    }
+    return SIZE_MAX;
+}
+
+// The camera: the matrix loaded in position mode right after the projection (NitroSDK's way: the projection, then
+// the camera, only mode switches, stores and lights between), else the first matrix load in position mode (a change
+// of the projection is checked on its own: projection_jumped). Spirit Tracks' cutscene of Byrne's fight draws a first
+// pass with an identity view before the projection and the camera: taken as the camera, that identity left the real
+// camera blended as an object, its translation in a straight line in the view while it turned round the two fighters,
+// and the 60 fps frames left the camera's path between the game's own frames: the picture shook.
+size_t camera_load(const std::vector<Entry>& e) {
+    const size_t p = projection_load(e);
+    if (p != SIZE_MAX) {
+        uint32_t mode = 0;
+        for (size_t i = p + entry_count(e[p].op); i < e.size(); i += entry_count(e[i].op)) {
+            const uint8_t op = e[i].op;
+            if (op == 0x10) { mode = e[i].param & 3; continue; }
+            if ((op == 0x16 || op == 0x17) && (mode == 1 || mode == 2)) return i;
+            if (op == 0x11 || op == 0x13 || op == 0x29 || op == 0x2A || op == 0x2B || (op >= 0x30 && op <= 0x34)) continue;
+            break;
+        }
+    }
+    uint32_t mode = 0;
+    for (size_t i = 0; i < e.size(); i += entry_count(e[i].op)) {
+        if (e[i].op == 0x10) mode = e[i].param & 3;
+        if ((e[i].op == 0x16 || e[i].op == 0x17) && (mode == 1 || mode == 2)) return i;
     }
     return SIZE_MAX;
 }
@@ -942,6 +957,7 @@ struct Draw {
     std::vector<size_t> chain;     // the matrix commands that made the position matrix, in order
     std::array<double, 3> view{};  // the vertex in view space (position matrix only)
     Mat4 pos{};                    // the position matrix
+    bool ortho = false;            // drawn with an orthographic projection (a title logo, a menu's quill: not the scene)
 };
 
 // Runs a stream's matrix stacks (projection and position; the vector and texture matrices do not move vertices).
@@ -1057,6 +1073,7 @@ std::vector<Draw> draws(const std::vector<Entry>& e) {
             d.index = begin, d.tex = tex, d.attr = attr, d.chain = chain, d.w = c[3];
             d.view = {vw[0], vw[1], vw[2]};
             d.pos = pos;
+            d.ortho = std::abs(proj[2][3]) < 1e-6;  // (w does not grow with the distance)
             if (std::abs(c[3]) > 1e-9) d.x = (c[0] / c[3] + 1) * 128, d.y = (1 - c[1] / c[3]) * 96;
             out.push_back(d);
         }
@@ -1328,19 +1345,26 @@ std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, 
     }
     struct Id {
         uint64_t model = 0;
+        uint64_t look = 0;  // all it draws (vertices, polygon attributes, textures), without its matrices
         bool placed = false;
         std::array<double, 3> at{};
     };
     const auto ids = [](const std::vector<Entry>& e, const std::vector<Chunk>& c) {
         std::vector<Id> out(c.size());
         for (size_t k = 0; k < c.size(); k++) {
-            uint64_t h = 1469598103934665603ull;
-            for (size_t i = c[k].first; i < c[k].first + c[k].entries && i < e.size(); i++)
-                if (is_vertex_op(e[i].op)) {
-                    h ^= e[i].op, h *= 1099511628211ull;
+            uint64_t h = 1469598103934665603ull, l = h;
+            for (size_t i = c[k].first; i < c[k].first + c[k].entries && i < e.size(); i++) {
+                const uint8_t op = e[i].op;
+                if (is_vertex_op(op)) {
+                    h ^= op, h *= 1099511628211ull;
                     h ^= e[i].param, h *= 1099511628211ull;
                 }
-            out[k].model = h;
+                if (op >= 0x20 && op != 0x50) {
+                    l ^= op, l *= 1099511628211ull;
+                    l ^= op == 0x29 ? e[i].param & 0xFFFF : e[i].param, l *= 1099511628211ull;
+                }
+            }
+            out[k].model = h, out[k].look = l;
         }
         const size_t cam = camera_load(e);
         Affine cm, ci;
@@ -1395,8 +1419,36 @@ std::vector<std::pair<size_t, size_t>> chunk_pairs(const std::vector<Entry>& a, 
         *placed = 0;
         for (const Id& id : ib) *placed += id.placed;
     }
+    // Pairing by order, unless the two chunks are known to be different objects: drawn the same (`look`: the matrices
+    // aside), standing apart, and one of them stands where another chunk drawn the same stood (or stands) in the other
+    // scene. A row of statues: only the
+    // first of the row loads the camera (11 entries more than the others, which pop it), so when the first goes off
+    // screen the next one takes its size and could not be found by place; by order it paired with the one gone, at
+    // another place and turned another way, and turned between the two for a frame.
+    std::unordered_multimap<uint64_t, size_t> a_by_look, b_by_look;
+    for (size_t i = 0; i < ca.size(); i++)
+        if (ia[i].placed) a_by_look.insert({ia[i].look, i});
+    for (size_t j = 0; j < cb.size(); j++)
+        if (ib[j].placed) b_by_look.insert({ib[j].look, j});
+    const auto apart = [](const Id& x, const Id& y) {
+        double d = 0;
+        for (int k = 0; k < 3; k++) d = std::max(d, std::abs(x.at[size_t(k)] - y.at[size_t(k)]));
+        return d >= kSame;
+    };
+    const auto other_there = [&](const std::unordered_multimap<uint64_t, size_t>& by, const std::vector<Id>& ids,
+                                 const Id& here, size_t not_this) {
+        const auto [lo, hi] = by.equal_range(here.look);
+        for (auto it = lo; it != hi; ++it)
+            if (it->second != not_this && !apart(ids[it->second], here)) return true;
+        return false;
+    };
+    const auto different = [&](size_t i, size_t j) {
+        if (!ia[i].placed || !ib[j].placed || ia[i].look != ib[j].look || !apart(ia[i], ib[j])) return false;
+        return other_there(a_by_look, ia, ib[j], i) || other_there(b_by_look, ib, ia[i], j);
+    };
     for (const auto& [i, j] : order)
-        if (pair_of[j] == SIZE_MAX && !used[i] && ca[i].entries == cb[j].entries) pair_of[j] = i, used[i] = true;
+        if (pair_of[j] == SIZE_MAX && !used[i] && ca[i].entries == cb[j].entries && !different(i, j))
+            pair_of[j] = i, used[i] = true;
     std::vector<std::pair<size_t, size_t>> out;
     for (size_t j = 0; j < cb.size(); j++)
         if (pair_of[j] != SIZE_MAX) out.push_back({pair_of[j], j});
@@ -1434,7 +1486,10 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
             for (int j = 0; j < 3; j++) w[size_t(j)] += ci.t[size_t(j)];
             s.at = w, s.placed = true;
         }
-        if (((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3) s.solid = false;
+        // (Not solid: a translucent polygon, a shadow, or a texture with translucent texels, A3I5 or A5I3: smoke,
+        // steam, sparkles, often drawn at full alpha with such a texture. Not what the focus follows.)
+        const uint32_t format = (d.tex >> 26) & 7;
+        if (d.ortho || ((d.attr >> 16) & 31) != 31 || ((d.attr >> 4) & 3) == 3 || format == 1 || format == 6) s.solid = false;
         if (d.w <= 0) continue;
         s.u += d.x / 256.0, s.v += d.y / 192.0, s.depth += -d.view[2], ++n[k];
     }
@@ -1446,7 +1501,10 @@ std::vector<Spot> spots(const std::vector<Entry>& e, const std::vector<Chunk>& c
 }  // namespace
 
 bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, double held_u, double held_v, double& u,
-                  double& v, std::string* why) {
+                  double& v, std::string* why, std::vector<FocusSpot>* spots_out, double mid_u, double mid_v,
+                  double* score_out, FocusPick* still) {
+    if (still) *still = {};
+    if (spots_out) spots_out->clear();
     const std::vector<Chunk> ca = chunks(a), cb = chunks(b);
     const std::vector<Spot> sa = spots(a, ca), sb = spots(b, cb);
     const auto pairs = chunk_pairs(a, b, ca, cb);
@@ -1464,16 +1522,46 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
             common[k] = d[k][d[k].size() / 2];
         }
     }
+    // How far the scenery slides across the picture (the median screen move): a camera that follows a subject (the
+    // opening's train: the world goes by, the train, Link and Zelda stay put in the picture). What then stays in its
+    // place in the picture is what the camera follows, a subject as much as what moves on its own.
+    double slide = 0;
+    {
+        std::vector<double> m;
+        for (const auto& [i, j] : pairs)
+            if (sa[i].seen && sb[j].seen) m.push_back(std::hypot((sb[j].u - sa[i].u) * 1.5, sb[j].v - sa[i].v));
+        if (!m.empty()) {
+            std::nth_element(m.begin(), m.begin() + long(m.size() / 2), m.end());
+            slide = m[m.size() / 2];
+        }
+    }
     double best = 1e9;
+    size_t chosen = SIZE_MAX;
     for (const auto& [i, j] : pairs) {
         const Spot &x = sa[i], &y = sb[j];
+        if (spots_out && y.seen && y.u >= 0 && y.u <= 1 && y.v >= 0 && y.v <= 1)
+            spots_out->push_back({float(y.u), float(y.v), 0});
         if (!x.placed || !y.placed || !y.seen || !y.solid || y.depth < 1) continue;
         if (y.u < 0.05 || y.u > 0.95 || y.v < 0.08 || y.v > 0.92) continue;
+        // (The same edges on the picture shown: a screen's half of a joined view is half of it, mid_v 0 or 1.)
+        const double shown_v = mid_v == 0.5 ? y.v : 0.5 - mid_v / 2 + y.v / 2;
+        if (shown_v < 0.08 || shown_v > 0.88) continue;
+        if (still) {
+            double sc = std::hypot((y.u - mid_u) * 1.5, y.v - mid_v);
+            if (std::hypot((y.u - held_u) * 1.5, y.v - held_v) < 0.08) sc -= 0.1;
+            if (!still->on || sc < still->score) *still = {true, y.u, y.v, sc};
+        }
         double moved = 0;
         for (size_t k = 0; k < 3; k++) moved = std::max(moved, std::abs(y.at[k] - x.at[k] - common[k]));
+        // Followed: the scenery slid by more than 1% of the picture, this one by under a fifth of that, and kept its
+        // distance (within 5%).
+        const bool followed = x.seen && slide > 0.01 &&
+                              std::hypot((y.u - x.u) * 1.5, y.v - x.v) < slide * 0.2 &&
+                              std::abs(y.depth - x.depth) < 0.05 * y.depth;
         // (Moved across the view: a fraction of its distance. Not by half a unit or more: another object.)
-        if (moved / y.depth < 0.002 || moved >= 0.5) continue;
-        double score = std::hypot((y.u - 0.5) * 1.5, y.v - 0.5);
+        if (!followed && (moved / y.depth < 0.002 || moved >= 0.5)) continue;
+        double score = std::hypot((y.u - mid_u) * 1.5, y.v - mid_v);
+        if (followed) score -= 0.15;  // (the subject: before what flies by, smoke puffs and sparkles)
         if (std::hypot((y.u - held_u) * 1.5, y.v - held_v) < 0.08) score -= 0.1;  // (what it followed: keep it)
         if (why) {
             char line[160];
@@ -1481,8 +1569,11 @@ bool moving_focus(const std::vector<Entry>& a, const std::vector<Entry>& b, doub
                           y.depth, moved, score);
             *why += line;
         }
-        if (score < best) best = score, u = y.u, v = y.v;
+        if (spots_out && !spots_out->empty()) spots_out->back().kind = 1;
+        if (score < best) best = score, u = y.u, v = y.v, chosen = spots_out ? spots_out->size() - 1 : SIZE_MAX;
     }
+    if (spots_out && chosen < spots_out->size()) (*spots_out)[chosen].kind = 2;
+    if (score_out) *score_out = best;
     return best < 1e9;
 }
 
